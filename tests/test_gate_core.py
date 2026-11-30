@@ -360,21 +360,35 @@ class TestT08Envelope(unittest.TestCase):
         p = make_params()
         self.assertEqual(clamp_to_envelope(p, 10 ** 9, 10 ** 9), (3_000_000, 3_000_000))
         self.assertEqual(clamp_to_envelope(p, -1_000_000, -1), (0, 0))        # no reverse
-        self.assertEqual(clamp_to_envelope(p, 1_000_000, -1_000_000), (1_000_000, 0))
-        self.assertEqual(clamp_to_envelope(p, 2_999_999, 3_000_001), (2_999_999, 3_000_000))
+        self.assertEqual(clamp_to_envelope(p, 1_000_000, -1_000_000), (0, 0))  # Option A: symmetrical zero
+        self.assertEqual(clamp_to_envelope(p, 2_999_999, 3_000_001), (2_999_998, 3_000_000))
 
     def test_over_envelope_proposal_is_clamped_in_run(self):
         h = Harness()
         h.to_run()
         res = h.tick(wheels=(50_000_000, 9_000_000))
         self.assertEqual(res.reason, Reason.PASS)
-        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (3_000_000, 3_000_000))
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (3_000_000, 540_000))
+        self.assertIn(Event.CLAMPED, res.events)
+
+    def test_proportional_scaling_preserves_turn_curvature(self):
+        """v=0.40 m/s, w=0.40 rad/s (3_240_609, 4_881_218) scales proportionally without straight-line distortion."""
+        h = Harness()
+        h.to_run()
+        res = h.tick(wheels=(3_240_609, 4_881_218))
+        self.assertEqual(res.reason, Reason.PASS)
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (1_991_680, 3_000_000))
+        self.assertIn(Event.CLAMPED, res.events)
+        res_ok = h.tick(wheels=(2_000_000, 2_500_000))
+        self.assertEqual(res_ok.reason, Reason.PASS)
+        self.assertNotIn(Event.CLAMPED, res_ok.events)
 
     def test_reverse_proposal_is_clamped_to_zero(self):
         h = Harness()
         h.to_run()
         res = h.tick(wheels=(-2_000_000, -2_000_000))
         self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
+        self.assertIn(Event.CLAMPED, res.events)
 
     def test_output_never_exceeds_envelope_over_many_random_looking_inputs(self):
         h = Harness()
