@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Marussa Metocharaki
 """
-QERRA Supervisory Gate -- Standalone Flight Recorder Auditor (Demo 7).
-SAFETY_CONCEPT.md v0.1: R-09, Section 9.
+QERRA Supervisory Gate -- Standalone Flight Recorder Auditor (Demo 7/8).
+SAFETY_CONCEPT.md v0.2: R-09, Section 9.
 
 Verifies:
   1. Monotonic sequence numbers starting at 0 with no gaps.
@@ -11,11 +11,13 @@ Verifies:
   4. Genesis hash equals 64 zeros.
   5. SHA-256 hash chain continuity: hash == SHA256(prev_hash + canonical_bytes).
   6. Truncation and rewrite detection against externally anchored head hash & final sequence number.
-  7. Deterministic offline replay through pure gate_core.step() (--replay).
+  7. Deterministic offline replay through pure gate_core.step() (--replay)
+     reconstructed directly from the run manifest in Record 0.
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import fields
 import json
 import os
 import sys
@@ -41,6 +43,44 @@ class VerificationResult:
     head_hash: Optional[str]
     error_message: str
     is_anchored: bool = False
+
+
+def extract_manifest_params(filepath: str) -> Tuple[GateParams, dict]:
+    """
+    Extracts and constructs GateParams from the Record 0 manifest in the audit log.
+    Fails with ValueError if Record 0 lacks a valid manifest or parameter block.
+    """
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            first_line = f.readline()
+    except Exception as e:
+        raise ValueError(f"Cannot read log file: {e}")
+
+    if not first_line or not first_line.strip():
+        raise ValueError("Log file is empty")
+
+    try:
+        record_0 = json.loads(first_line)
+    except Exception as e:
+        raise ValueError(f"Record 0 JSON parse error: {e}")
+
+    manifest = record_0.get("manifest")
+    if not manifest or not isinstance(manifest, dict):
+        raise ValueError(
+            "Record 0 does not contain a 'manifest' object. "
+            "Log was produced by an unhardened or legacy controller."
+        )
+
+    params_dict = manifest.get("params")
+    if not params_dict or not isinstance(params_dict, dict):
+        raise ValueError("Record 0 manifest does not contain a 'params' dictionary.")
+
+    try:
+        params = GateParams(**params_dict)
+    except Exception as e:
+        raise ValueError(f"Failed to instantiate GateParams from manifest parameters: {e}")
+
+    return params, manifest
 
 
 def verify_log_file(
@@ -75,7 +115,7 @@ def verify_log_file(
             error_message="Log file is empty",
         )
 
-    # Check rule 3: Reject Windows CRLF (\r\n) corruptions
+    # Reject Windows CRLF (\r\n) corruptions
     if b"\r\n" in raw_bytes:
         return VerificationResult(
             is_valid=False,
@@ -186,7 +226,7 @@ def verify_log_file(
         current_hash = recorded_hash
         expected_prev_hash = current_hash
 
-    # 5. External Anchor Verification (Truncation and rewrite detection)
+    # 5. External Anchor Verification
     is_anchored = False
     if expected_head_seq is not None or expected_head_hash is not None:
         is_anchored = True
@@ -318,7 +358,6 @@ def main():
     parser.add_argument("--anchor-hash", type=str, default=None, help="Expected final SHA-256 head hash")
     parser.add_argument("--anchor-file", type=str, default=None, help="Path to ANCHOR.txt containing head hash")
     parser.add_argument("--replay", action="store_true", help="Replay inputs through pure gate_core.step() and verify bit-for-bit output match")
-    parser.add_argument("--lidar-n", type=int, default=None, help="Expected LiDAR samples count for replay")
     args = parser.parse_args()
 
     expected_seq = args.anchor_seq
@@ -358,20 +397,30 @@ def main():
 
     # 2. Replay audit if requested
     if args.replay:
-        # Infer lidar_n from first record with ranges_m if not explicitly specified
-        lidar_n = args.lidar_n
-        if lidar_n is None:
-            with open(args.log_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    rec = json.loads(line)
-                    inp = rec.get("inputs")
-                    if inp and isinstance(inp.get("ranges_m"), list):
-                        lidar_n = len(inp["ranges_m"])
-                        break
-        if lidar_n is None:
-            lidar_n = 5  # fallback test default
+        try:
+            replay_params, manifest = extract_manifest_params(args.log_path)
+        except ValueError as exc:
+            print("!" * 70)
+            print(f"[REPLAY AUDIT FAILED] {exc}")
+            print("!" * 70)
+            sys.exit(2)
 
-        replay_params = get_live_gate_params(lidar_n_expected=lidar_n)
+        # Compare replay parameters against today's live code defaults
+        try:
+            default_params = get_live_gate_params(lidar_n_expected=replay_params.lidar_n_expected)
+            diffs = []
+            for f in fields(replay_params):
+                val_run = getattr(replay_params, f.name)
+                val_def = getattr(default_params, f.name)
+                if val_run != val_def:
+                    diffs.append(f"{f.name}: run={val_run} vs default={val_def}")
+            if diffs:
+                print("[REPLAY NOTICE] Run parameters differ from current code defaults:")
+                for d in diffs:
+                    print(f"  • {d}")
+        except Exception:
+            pass
+
         ok, replayed_count, err = replay_log_file(args.log_path, replay_params)
         if ok:
             print(f"[REPLAY AUDIT PASSED] All {replayed_count} control cycles reproduced bit-for-bit through pure core step().")
