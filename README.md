@@ -33,7 +33,7 @@ The setting this is built for: a transport cobot in a hospital corridor yields a
 
 QERRA-v2 Classical is an open-source execution guard for autonomous robots and AI systems.
 
-A mobile robot should never rely on an unpredictable neural network to make life-or-death physical decisions. If a complex model lags or hallucinates, a 70 kg machine can crush someone.
+A mobile robot should never rely on an unpredictable neural network to make safety-relevant physical motion decisions. If a complex model lags or hallucinates, a 70 kg machine can crush someone.
 
 QERRA addresses this by splitting safety into three separate, accountable jobs that run in a strict sequence:
 
@@ -310,6 +310,15 @@ values/
 - **Social Manners & Etiquette (QERRA-THRIVE v2.0.0):** 12 value vectors ranking candidate actions for human courtesy (quiet "whisper mode" in corridors, lawn/flora protection) with native PyTrees integration.
 - **Tested and CI-checked:** Host tests run on Ubuntu (Python 3.10) in the `tests.yml` GitHub Actions workflow and locally on Windows 11 (Python 3.12 and 3.14); the ROS 2 integration suite runs in the official `ros:jazzy` container in the `ros2_jazzy.yml` workflow. The workflow builds only the standalone `qerra_core` package with `colcon build --packages-select qerra_core` (`src/qerra_msgs` is masked from discovery by `src/qerra_msgs/COLCON_IGNORE` and excluded from the `package.xml` dependencies), installs and inspects the launch file, and starts the node through the launch interface. Current counts are in [Running the Tests](#running-the-tests); counts change as tests are added, and the workflow runs are the source of truth for CI status.
 
+### Post-v2.5.0 fixes on `main`
+
+These changes are on `main` after the v2.5.0 release. The package version remains `2.5.0`, so the v2.5.0 tag and its release archive do not contain them. Verification so far is local (see [Running the Tests](#running-the-tests)).
+
+- **Proportional wheel clamping (`gate/gate_core.py`):** when forward wheel commands exceed `w_max_urad_s`, `clamp_to_envelope()` scales both wheels by a curvature-preserving integer ratio. The earlier independent per-wheel clamp could distort a turn into straight-line motion. `step()` emits `Event.CLAMPED` on `Reason.PASS` ticks whenever clamping modifies a valid proposal. AR-2 Option A, the symmetric `(0, 0)` clamp on any reverse wheel command, is unchanged.
+- **Twist numeric overflow guard (`ros2/qerra_gate_node.py`):** `twist_to_wheel_speeds()` and `_cmd_vel_callback()` catch `(ValueError, ArithmeticError)`, so an extreme finite float (for example `1e303`) that overflows float-to-integer conversion fails closed through `proposal_invalid=True` inhibition instead of raising `OverflowError` out of `rclpy.spin()`.
+- **Flight-log restart protection (`gate/gate_log.py`, `ros2/qerra_gate_node.py`):** `GateLogger` refuses to append `seq=0` to an existing non-empty file (`FileExistsError`). On restart, `QerraGateNode` rotates to a collision-free sibling path (`.1.jsonl`, `.2.jsonl`, ...) through `open_node_flight_logger()` / `resolve_unique_log_path()`, so earlier SHA-256 flight logs are not appended to.
+- **Lean-environment test skipping (`tests/test_bridge_fail_closed.py`, `tests/test_vectors.py`, `tests/test_cases.py`):** when `sentence_transformers` is absent, `ImportError` guards skip the NLP tests instead of failing `unittest discover` with `ModuleNotFoundError`.
+
 ---
 
 ## Calibrated Benchmarks
@@ -342,6 +351,8 @@ QERRA-v2 Classical provides ROS 2 Jazzy integration in two separate parts: the p
 ### 1. Physical Supervisory Gate (`qerra_gate_node`)
 
 A standalone ROS 2 node (version 0.3.2, in the `ament_python` package `qerra_core`) that wraps the pure gate core (`gate_core.py` v0.5). It can be configured as an external Pattern B command interceptor between an untrusted command proposer and the base controller. It applies both the lidar stopping envelope (Layer 1A) and the distress reflex (Layer 1B).
+
+**Package scope:** this repository contains all three layers (`gate/`, `hsr/`, SEMEV-12 and QERRA-THRIVE). The `qerra_core` ROS 2 package ships only Layer 1A (`gate/`), Layer 1B (`hsr/`), the ROS 2 gate node (`ros2/`), `launch/` and `verify_log.py`. Layers 2 and 3 are advisory layers in the repository and are not installed as part of `qerra_core`.
 
 ```text
 Nav2 controller_server or another untrusted proposer
@@ -403,7 +414,7 @@ ros2 topic pub --once /gate/reset std_msgs/msg/String "{data: operator}"
 ```
 
 **Subscribes to:**
-- `/cmd_vel` (`geometry_msgs/msg/Twist`) — untrusted velocity proposals from navigation planners. In Pattern B, the launch argument `cmd_vel_in` remaps this input, for example to `/cmd_vel_nav`. `Twist` only; `TwistStamped` is not supported directly (bridge with a suitable adapter if downstream controllers require stamped velocity).
+- `/cmd_vel` (`geometry_msgs/msg/Twist`) — untrusted velocity proposals from navigation planners. In Pattern B, the launch argument `cmd_vel_in` remaps this input, for example to `/cmd_vel_nav`. `Twist` only; `TwistStamped` is not supported directly. The ROS 2 Jazzy `ros2_control` `diff_drive_controller` requires `geometry_msgs/msg/TwistStamped` on `~/cmd_vel`, so driving it from `qerra_gate_node` needs an external `Twist`-to-`TwistStamped` bridge node on the gate output.
 - `/scan` (`sensor_msgs/msg/LaserScan`) — forward obstacle ranges with fixed, parameterised geometry. Subscribes using `qos_profile_sensor_data` (Best Effort + Volatile) to match the common ROS 2 sensor-data profile; check the actual QoS offered by the target LiDAR driver. Every message passes `validate_laserscan_metadata()` and the REP-117 range-bound handling before it reaches the gate (see Fail-closed behaviour).
 - `/odom` (`nav_msgs/msg/Odometry`, QoS depth 10) — measured chassis twist. `_odom_callback()` converts `linear.x` / `angular.z` into integer wheel speeds (`meas_left_urad_s`, `meas_right_urad_s`) via `twist_to_wheel_speeds()` and stamps them at callback receipt. A 100 ms freshness and backward clock-jump watchdog (`odom_age_us < 0 or odom_age_us > 100_000`) resets the measured speeds to `None` (as do non-finite or malformed messages). The measured speeds feed the gate in two places: the measured-velocity term $v_{meas}$ of the stopping envelope (`None` falls back to the commanded speed) and the standstill check that blocks the recovery calm dwell when `standstill_required=True`. In Pattern B, the launch argument `odom_topic` remaps this input.
 - `/hsr/telemetry` (`std_msgs/msg/String`, JSON) — only when `hsr_source="topic"`. The node routes `msg.data` into `HsrReceiver.push()`, which applies the same wire-contract parsing and stream monitor as the UDP path. The launch argument `hsr_topic` sets and remaps this topic. The default `hsr_source` remains `"udp"` for Webots.
@@ -437,7 +448,7 @@ ros2 topic pub --once /gate/reset std_msgs/msg/String "{data: operator}"
 | `t_react_ms` | `96.0` | Reaction-time profile in milliseconds; `160.0` for the stated 10 Hz hardware profile |
 | `lidar_period_ms` | `32.0` | Expected lidar scan period; `100.0` for the stated hardware profile |
 | `lidar_stale_ms` | `96.0` | Maximum accepted scan age; must be at least `2 * lidar_period_ms + dt_ms`; `300.0` for the stated hardware profile |
-| `flight_log_path` | `""` | JSONL flight-log path; empty disables node flight logging |
+| `flight_log_path` | `""` | JSONL flight-log path; empty disables node flight logging. An existing non-empty file is not appended to; the node rotates to `.1.jsonl`, `.2.jsonl`, ... |
 
 **Fail-closed behaviour:**
 - **LaserScan validation (sensor geometry guard):** incoming `sensor_msgs/LaserScan` messages are validated against a 10-point metadata physical-invariant checklist (`validate_laserscan_metadata()`) and REP-117 range bounds (`range_min`, `range_max`), failing closed (`TRIP_SENSOR_INVALID`) on geometry mismatch, out-of-bounds readings, or corruption. The validator never raises; it returns a fixed reason token. The checks, in order, are: `metadata_missing`, `beam_count_mismatch`, `stamp_invalid` (including `nanosec < 1e9`), `frame_id_invalid`, `angle_increment_invalid`, `angle_bounds_invalid`, `fov_mismatch` (default tolerance 0.087 rad), `angle_increment_inconsistent` (span against `increment × (n − 1)`, tolerance 1.5 increments), `scan_not_centered` (default tolerance 0.087 rad, because the corridor filter assumes a symmetric field of view) and `range_limits_invalid`. A rejected scan is discarded (`_latest_ranges = None`), so the gate sees no valid scan. For range bounds, a forward-corridor reading strictly below `range_min` becomes `NaN` and trips `TRIP_SENSOR_INVALID` (lens occlusion or crosstalk). A lateral reading below `range_min` outside the forward corridor is masked to `+inf` without tripping, to avoid nuisance trips from brackets and chassis. A reading above `range_max` is treated as `+inf` and excluded from the raw liveness count.
@@ -489,7 +500,7 @@ Definitions: *compute* is time spent inside the tick callback; *interval* is the
 
 No benchmark or behavioural comparison between QERRA and `nav2_collision_monitor` has been run. The comparison below is architectural, based on the Nav2 documentation, and the layered topology is a proposal that is not tested in CI.
 
-- **Nav2 Collision Monitor** is a geometric monitor that runs as an independent node below Nav2's controller, between a velocity-command input and output topic. It evaluates configurable polygon and circle zones against `LaserScan`, `PointCloud2` and `Range` sources and applies one of several models: stop, slowdown, limit, or approach (an estimated time to collision that scales the commanded velocity). It stops the robot when source data goes stale beyond a configurable timeout. It scales or zeroes commanded velocity while a zone is violated.
+- **Nav2 Collision Monitor** is a geometric monitor that runs as an independent node below Nav2's controller, between a velocity-command input and output topic. It evaluates configurable polygon and circle zones against `LaserScan`, `PointCloud2` and `Range` sources and applies zone-based stop, slowdown, limit, or approach behaviours (approach uses an estimated time to collision to scale the commanded velocity). It stops the robot when source data goes stale beyond a configurable timeout. It scales or zeroes commanded velocity while a zone is violated.
 - **QERRA Supervisory Gate** is an independent execution guard at the base boundary (Doer-Checker, Simplex-inspired). On any trip it clamps to `(0, 0)` and latches. It adds physical standstill qualification, a 1.0 s calm dwell, an explicit operator reset, the Layer 1B assistive distress reflex, and a hash-chained SHA-256 flight log that can be replayed offline. Its obstacle geometry is a single forward corridor, which is narrower than Nav2's polygon zones.
 - **Proposed layered topology:**
 
@@ -505,15 +516,15 @@ No benchmark or behavioural comparison between QERRA and `nav2_collision_monitor
 ### Known limitations of the ROS 2 node
 
 1. **Reaction-time estimates are not WCET bounds.** The node exposes a 96 ms simulation profile and a 160 ms hardware profile. The component values behind them (scan period, transport, gate tick, scheduling jitter, actuator response) are engineering estimates. The container measurements above characterize executor and DDS software timing in one environment, but scanner acquisition, driver latency, operating-system scheduling on target hardware and actuator response still require measurement on the target system. The estimated chains total roughly 86 to 98 ms and 154 to 166 ms, so the profile values are mid-range, not upper bounds.
-2. **General-purpose scheduling.** The tick is a ROS timer in Python on a general-purpose OS. It is nominally 31.25 Hz; garbage collection, disk I/O and scheduling can delay it. The node uses a `SingleThreadedExecutor`, so a slow callback (for example a long scan callback) delays the timer: the head-of-line blocking demonstration above shows every tick missing its deadline when a 40 ms callback shares the executor. When the flight log is enabled, its write and `fsync` run inside the tick; in the container measurement this added to tick compute time (Scenario 4), but disk behaviour on target hardware is untested. Green CI does not prove a hard real-time deadline or a bounded maximum callback latency. The node also relies on `SingleThreadedExecutor` serialization of its shared callback state (`_latest_proposal`, `_latest_ranges`, `_reset_requested`, `_meas_left_urad_s`, `_meas_right_urad_s` and `_odom_stamp_us`) and uses no mutex locks, so moving callbacks into concurrent or reentrant callback groups would require explicit synchronization.
-3. **Lidar freshness trade-off.** The 10 Hz hardware profile uses a 300 ms `lidar_stale_ms` limit to accommodate the configured 100 ms scan period and the timing invariant, which is looser than the 96 ms simulation limit. The reaction-time budget counts one scan period, while the accepted scan age is three periods (96 ms in simulation, 300 ms on hardware), so a scan older than the budget assumes can still be accepted. This is a configuration choice, not evidence that a 300 ms-old scan is safe in every operating condition.
+2. **General-purpose scheduling.** The tick is a ROS timer in Python on a general-purpose OS. It is nominally 31.25 Hz; garbage collection, disk I/O and scheduling can delay it. The node uses a `SingleThreadedExecutor`, so a slow callback (for example a long scan callback) delays the timer: the head-of-line blocking demonstration above shows every tick missing its deadline when a 40 ms callback shares the executor. When the flight log is enabled, its write and `fsync` run inside the tick; in the container measurement this added to tick compute time (Scenario 4), but disk behaviour on target hardware is untested. Green CI does not prove a hard real-time deadline or a bounded maximum callback latency. The node also relies on `SingleThreadedExecutor` serialization of its shared callback state (`_latest_proposal`, `_latest_ranges`, `_reset_requested`, `_meas_left_urad_s`, `_meas_right_urad_s` and `_odom_stamp_us`) and uses no mutex locks, so moving callbacks into concurrent or reentrant callback groups would require explicit synchronization. The tick timer and the elapsed-time watchdogs use the node clock: with `use_sim_time:=true`, `self.get_clock().now()` stalls if `/clock` stops publishing, so the watchdogs cannot detect wall-clock silence during a `/clock` freeze, and the tick timer is not expected to fire or publish a zero command. This follows from the source and is not covered by a test; an independent downstream command timeout is required.
+3. **Lidar freshness trade-off.** The 10 Hz hardware profile uses a 300 ms `lidar_stale_ms` limit to accommodate the configured 100 ms scan period and the timing invariant, which is looser than the 96 ms simulation limit. The reaction-time budget counts one scan period, while the accepted scan age is three periods (96 ms in simulation, 300 ms on hardware), so a scan older than the budget assumes can still be accepted. In the 10 Hz profile, `lidar_stale_ms` (300 ms) exceeds the `t_react_ms` (160 ms) included in `d_stop`, so a silent scan freeze can persist for up to 300 ms (plus the wait for the next control tick) before `TRIP_SENSOR_INVALID` trips. This is a configuration choice, not evidence that a 300 ms-old scan is safe in every operating condition.
 4. **Optional flight logging and audit anchoring.** The node supports the SHA-256 JSONL flight recorder and R-10 fail-closed handling when `flight_log_path` is configured; an empty path disables it. A hash chain detects alteration relative to a trusted anchor, and a chain stored only alongside its own log is not an independent tamper-proof record. The node does not anchor its head hash anywhere else.
 5. **Localhost is an assumed trusted process boundary, not authentication.** The localhost UDP channels (5005 proposals and 5006 operator reset in the Webots controller, 5007 clock echo and 5008 HSR telemetry) and the ROS 2 topics (including `/hsr/telemetry` when `hsr_source="topic"`) are unauthenticated, and ROS 2 DDS does not enforce sole-publisher authority on `/cmd_vel_safe`. `/gate/reset` accepts the operator string from any publisher that can reach the topic. A same-user local attacker can publish directly to `/cmd_vel_safe`, which bypasses the gate, and application-level HMAC on localhost UDP would not stop that attacker. Real protection needs operating-system access controls, user separation and, where appropriate, SROS2.
 6. **Two executable exploit scenarios.** `tests/test_adversarial_hsr.py` demonstrates two behaviours the current design does not prevent:
    - **Masked-distress re-arm.** An attacker who silences the genuine producer can forge a counter regression, the 160 ms rebase, the 1.0 s clear dwell and an operator reset, and force the gate back to `RUN` while real distress persists. The robot stays inside the stopping envelope and subject to every other trip.
    - **Ingestion crowding.** A flood of more than 256 datagrams per tick delays evaluation of a trailing `CRITICAL` datagram across ticks.
 7. **Stream monitor scope.** The monitor detects counter and sequence faults on the HSR telemetry stream only. It cannot detect a frozen sensor behind a producer that keeps publishing fresh counters and timestamps, and the synthetic producer stamps from the clock echo, not from sensor capture. `/scan` has freshness and metadata validation but no content-freeze detection: a frozen scan republished with fresh stamps is not detected.
-8. **Proposal and odometry stamping, and message type.** `Twist` has no header, so proposals are stamped at node receipt. The 150 ms watchdog therefore detects stalls at the gate, and planner compute lag is unmeasured. `/odom` likewise uses callback receipt time (`_get_ros_time_us()`) rather than `Odometry.header.stamp`, so its 100 ms watchdog bounds time since receipt, not the age of the underlying measurement. `/odom` is unauthenticated: a forged `/odom` message could report a false standstill or a false measured speed, and this is unmitigated under the localhost/ROS trust boundary. The backward clock-jump guard (`odom_age_us < 0`) and the live `/odom` DDS path are covered by tests for the scenarios described above, but those tests do not make the measurement itself trustworthy. `Twist` only, in and out; no `TwistStamped` support.
+8. **Proposal and odometry stamping, and message type.** `Twist` has no header, so proposals are stamped at node receipt. The 150 ms watchdog therefore detects stalls at the gate, and planner compute lag is unmeasured. `/odom` likewise uses callback receipt time (`_get_ros_time_us()`) rather than `Odometry.header.stamp`, so its 100 ms watchdog bounds time since receipt, not the age of the underlying measurement. `/odom` is unauthenticated: a forged `/odom` message could report a false standstill or a false measured speed, and this is unmitigated under the localhost/ROS trust boundary. The backward clock-jump guard (`odom_age_us < 0`) and the live `/odom` DDS path are covered by tests for the scenarios described above, but those tests do not make the measurement itself trustworthy. `Twist` only, in and out; no `TwistStamped` support. The ROS 2 Jazzy `diff_drive_controller` requires `TwistStamped`, so that integration needs an external `Twist`-to-`TwistStamped` bridge node, which is not provided or tested here.
 9. **One forward corridor; sensor and `/odom` quality.** A single lidar with fixed geometry parameters, and a single straight forward corridor filter: there is no curved or pivot swept-volume model, no lateral or rear protection and no TF handling. `LaserScan` metadata and REP-117 range bounds are validated (see Fail-closed behaviour), but `frame_id` is only checked to be a non-empty string and is not compared with an expected frame or transform. A planar 2D lidar cannot optically distinguish an ideal light absorber from open air, and some drivers report below-minimum returns as `NaN` or `+inf`, which the blind-zone rule cannot see. `d_stop` evaluates $v_{ref} = \max(v_{cmd}, v_{meas})$, so a measured speed above the commanded speed enlarges the envelope, but the result is only as good as the `/odom` source. `standstill_required` defaults to `False` in `GateParams`, the ROS 2 node and the launch file (while `QERRA_STANDSTILL_REQUIRED` defaults to `"1"` in the Webots controller). `/odom` verifies physical motion only when it is backed by closed-loop encoders or state estimation (`open_loop=false` in `diff_drive_controller`); under `open_loop=true` it does not, and it cannot detect four-wheel locked skidding.
 10. **Latch coverage.** The node fault latch covers exceptions in the control tick. It does not by itself guarantee recovery from process termination, operating-system failure, or every possible subscription-callback failure.
 11. **No empirical comparison with other safety monitors.** QERRA has not been benchmarked against `nav2_collision_monitor` or similar, and no claim of superiority is made. The architectural relationship and the proposed layered topology are described above; they are not validated by tests.
@@ -745,12 +756,13 @@ While earlier versions of QERRA caught frozen frames in ROS 2, the Webots simula
 ├── tests/
 │   ├── test_cases.py                        # SEMEV-12 regression script (15 cases)
 │   ├── test_vectors.py                      # Vector unit tests
-│   ├── test_verify_manifest.py              # Replay-from-manifest tests for verify_log.py
+│   ├── test_verify_manifest.py              # Replay-from-manifest tests for verify_log.py (3 standalone tests)
 │   ├── test_gate_*.py                       # Supervisory gate tests (core, IPC, lidar, link, log) and ROS 2 node tests (translators, HSR receiver, wiring, fault latch)
-│   ├── test_gate_core.py                    # Gate Core tests incl. TestStandstillDwellQualification (4) and TestMeasuredVelocityStoppingEnvelope (3) (68 tests)
+│   ├── test_gate_core.py                    # Gate Core tests incl. TestStandstillDwellQualification (4) and TestMeasuredVelocityStoppingEnvelope (3) (69 tests)
 │   ├── test_gate_invariants.py              # Stdlib property tests over defined input grids (>117,000 state transitions): zero actuator authority outside RUN, stopping-envelope lower bound, clock monotonicity, standstill-dwell gating, HSR stream-monitor properties
+│   ├── test_gate_log.py                     # Hash-chained flight-log tests, including 3 restart-safety tests (19 tests)
 │   ├── test_gate_lidar.py                   # Corridor filter and pipeline tests incl. REP-117 range_min / range_max bounds (15 tests)
-│   ├── test_gate_ros2_node.py               # ROS 2 node translators, regressions, Phase 1 Twist tests, HSR topic push pathway and test_standstill_and_odometry_telemetry (22 tests)
+│   ├── test_gate_ros2_node.py               # ROS 2 node translators, regressions, Phase 1 Twist tests, overflow rejection, log rotation, HSR topic push pathway and odometry telemetry (25 tests)
 │   ├── test_gate_ros2_node_wiring.py        # Wiring, parameter construction, forged-input and fault-injection tests (8 tests)
 │   ├── test_gate_ros2_odom.py               # 8 isolated /odom ingestion, 100 ms freshness and backward clock-jump tests (ROS 2 module stubs)
 │   ├── test_gate_ros2_laserscan_metadata.py # 27 tests: 10-point LaserScan metadata checklist and REP-117 range_min / range_max callback bounds
@@ -809,24 +821,31 @@ Everything under `tests/` with unittest (use this exact form; `tests/` is not a 
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-Everything under `tests/` with pytest (the form used for the local Windows 11 results below):
+Standalone replay-from-manifest tests:
+
+```bash
+python tests/test_verify_manifest.py
+```
+
+Everything under `tests/` with pytest:
 
 ```bash
 python -m pytest tests/ -v
 ```
 
-**Reported results (single source for test counts).** Package metadata is v2.5.0 (Gate Core v0.5, ROS 2 Node v0.3.2); the figures below are for `main` at that release candidate, including the post-v2.4.2 hardening and Phase 1–4 additions. No GitHub Actions run numbers or durations are quoted here, because they change with every push: use [`tests.yml`](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/tests.yml) and [`ros2_jazzy.yml`](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/ros2_jazzy.yml) as the live source of truth for CI runs. The Ubuntu host CI job (`tests.yml`) uses Python 3.10; the author's local Windows 11 runs use Python 3.12 and 3.14.
+**Reported results (single source for test counts).** Package metadata is v2.5.0 (Gate Core v0.5, ROS 2 Node v0.3.2); the host figures below are for `main` with the post-v2.5.0 fixes, verified locally on Windows 11 and not yet re-run in GitHub Actions. No GitHub Actions run numbers or durations are quoted here, because they change with every push: use [`tests.yml`](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/tests.yml) and [`ros2_jazzy.yml`](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/ros2_jazzy.yml) as the live source of truth for CI runs. The Ubuntu host CI job (`tests.yml`) uses Python 3.10; the local Windows 11 host figure below was recorded with Python 3.14.0.
 
-- **Host suite on hosts without `rclpy` (local Windows 11 and the Ubuntu job in `tests.yml`):** 319 passed, 16 skipped cleanly, 0 failures. The skips are the ROS-dependent live test modules that need `rclpy`; they are exercised in the ROS 2 Jazzy container workflow.
+- **Host suite (`python -m unittest discover -s tests -p "test_*.py"`; Windows 11, Python 3.14.0, without `rclpy`):** 325 ran: 309 passed, 16 skipped cleanly, 0 failures. The skips are the ROS-dependent live test modules that need `rclpy`; they are exercised in the ROS 2 Jazzy container workflow.
 - **QERRA-HSR suite (`python -m unittest discover -s hsr -t . -v`):** 20 passing.
 - **SEMEV-12 regression (`python -m tests.test_cases`):** 15/15 passing.
-- **Notable host modules:** `tests/test_gate_core.py` (68 tests, including `TestStandstillDwellQualification` with 4 tests and `TestMeasuredVelocityStoppingEnvelope` with 3 tests), `tests/test_gate_invariants.py` (stdlib property tests that check the zero-actuator-authority, stopping-envelope lower-bound, clock-monotonicity, standstill-dwell and HSR stream-monitor invariants over more than 117,000 state transitions on defined input grids; this is exhaustive checking of those grids, not a formal proof), `tests/test_gate_lidar.py` (15 tests, including the REP-117 range bounds), `tests/test_hsr_conformance.py` (8 tests, including a 28,028-case float-to-permille grid sweep and a 24-case malformed-wire matrix), `tests/test_hsr_receiver_diagnostics.py` (8 tests for monotonic receiver counters and sanitized rejection categories), `tests/test_hsr_stream_matrix.py` (6 stream-monitor edge-case tests, including the 159 ms / 160 ms rebase boundary) and `tests/test_adversarial_hsr.py` (2 exploit demonstrations).
-- **ROS 2 Jazzy container integration suite (`ros2_jazzy.yml`, `ros:jazzy`):** 80 tests passing across 8 modules (`22 + 8 + 8 + 27 + 6 + 4 + 1 + 4 = 80`):
-  - 22 in `test_gate_ros2_node.py`: translators, 10 Hz scaling, HSR reset phase sweeps, Phase 1 non-finite Twist regressions, the HSR topic push pathway, and `test_standstill_and_odometry_telemetry`.
+- **Replay-from-manifest (`python tests/test_verify_manifest.py`):** 3/3 passing.
+- **Notable host modules:** `tests/test_gate_core.py` (69 tests, including `TestStandstillDwellQualification` with 4 tests and `TestMeasuredVelocityStoppingEnvelope` with 3 tests), `tests/test_gate_invariants.py` (stdlib property tests that check the zero-actuator-authority, stopping-envelope lower-bound, clock-monotonicity, standstill-dwell and HSR stream-monitor invariants over more than 117,000 state transitions on defined input grids; this is exhaustive checking of those grids, not a formal proof), `tests/test_gate_log.py` (19 tests, including 3 restart-safety tests), `tests/test_gate_lidar.py` (15 tests, including the REP-117 range bounds), `tests/test_hsr_conformance.py` (8 tests, including a 28,028-case float-to-permille grid sweep and a 24-case malformed-wire matrix), `tests/test_hsr_receiver_diagnostics.py` (8 tests for monotonic receiver counters and sanitized rejection categories), `tests/test_hsr_stream_matrix.py` (6 stream-monitor edge-case tests, including the 159 ms / 160 ms rebase boundary) and `tests/test_adversarial_hsr.py` (2 exploit demonstrations).
+- **ROS 2 Jazzy container integration suite (`ros2_jazzy.yml`, `ros:jazzy`):** at v2.5.0 the 8 modules define 82 tests (`23 + 8 + 8 + 27 + 7 + 4 + 1 + 4 = 82`). The 2 additional tests in `test_gate_ros2_node.py` (`23 -> 25`) are verified locally on Windows and will run in `ros:jazzy` upon push to `main`; no container pass count is claimed for them yet.
+  - 25 locally (23 at v2.5.0) in `test_gate_ros2_node.py`: translators, overflow rejection, log rotation, 10 Hz scaling, HSR reset phase sweeps, Phase 1 non-finite Twist regressions, the HSR topic push pathway, and `test_standstill_and_odometry_telemetry`.
   - 8 in `test_gate_ros2_node_wiring.py`: wiring, parameter construction, forged input and fault-injection tests.
   - 8 in `test_gate_ros2_odom.py`: `/odom` ingestion, 100 ms freshness ceiling, `NaN`/`Inf`/malformed rejection, recovery, and `test_backward_clock_jump_fails_closed` with negative-age subtests (`-50_000` µs, `-1` µs). Isolated ROS 2 module stubs; the module executes identically on Windows and in `ros:jazzy`.
   - 27 in `test_gate_ros2_laserscan_metadata.py`: the 10-point LaserScan metadata checklist and the REP-117 `range_min` / `range_max` callback bounds.
-  - 6 in `test_gate_ros2_live_traffic.py`: live CycloneDDS pub/sub for Twist, Scan, Odom and HSR watchdog tests, including the live `nav_msgs/msg/Odometry` publisher test `test_live_topic_traffic_odom_pub_sub_and_watchdog` and the live HSR topic class `TestGateRos2LiveHsrTopicTraffic`.
+  - 7 in `test_gate_ros2_live_traffic.py`: live CycloneDDS pub/sub for Twist, Scan, Odom and HSR watchdog tests, including the live `nav_msgs/msg/Odometry` publisher test `test_live_topic_traffic_odom_pub_sub_and_watchdog` and the live HSR topic class `TestGateRos2LiveHsrTopicTraffic`.
   - 4 in `test_gate_ros2_dual_protocol.py`: live DDS plus UDP reflex co-execution, including 2 node-level `rclpy` regressions.
   - 1 in `test_gate_ros2_remapping.py`: Pattern B topic remapping and default-topic isolation.
   - 4 in `test_gate_ros2_nav2_exterior.py`: Nav2-compatible exterior command-interface tests.
@@ -837,7 +856,27 @@ python -m pytest tests/ -v
 Verify the Demo 7 flight-recorder log against its anchored head hash:
 
 ```bash
-python verify_log.py results/RUN_1791713619/gate_audit.jsonl --anchor-seq 1484 --anchor-hash ae37ae62227c4fdca51233b7e4189607898ae2c27eca5bf0847414d1f0d4c191 --replay
+python verify_log.py results/RUN_1791713619/gate_audit.jsonl --anchor-seq 1484 --anchor-hash ae37ae62227c4fdca51233b7e4189607898ae2c27eca5bf0847414d1f0d4c191
+```
+
+The Demo 7 log predates the Record 0 manifest and the logged `inputs` fields, so it supports hash-chain verification only, not `--replay`.
+
+Verify and replay the Demo 8 log (2,077 cycles):
+
+```bash
+python verify_log.py results/DEMO8_VIDEO_1792575455/gate_audit.jsonl --anchor-seq 2076 --anchor-hash 8e67456f4ba4c7a980c75a5805126f4e0b0a7e80af09aa70480bd734aee561cd --replay
+```
+
+Verify and replay the Demo 9 log (438 cycles):
+
+```bash
+python verify_log.py results/DEMO9_SCENARIO_B_FINAL/gate_audit.jsonl --anchor-seq 437 --anchor-hash eccb0d85416cf4a651205f34f3cc0d9275bff6e2b3baa512e4b23dbef0c2714a --replay
+```
+
+Replay the Demo 10 log without an external anchor (reproduces 439/439 cycles):
+
+```bash
+python verify_log.py results/DEMO10_FROZEN_FRAME_20261120_125540/gate_audit.jsonl --replay
 ```
 
 ---
@@ -863,8 +902,10 @@ All three layers are implemented. The evidence level differs by layer and is sta
 - **Not a safety function.** QERRA is an open-source research and middleware tool, not a certified commercial safety system. It is not SIL/PL rated. Python on a general-purpose operating system cannot guarantee hard real-time deadlines.
 - **0.0 is not an emergency stop.** A zero wheel command is a software setpoint delivered to motor controllers; it is not a hardware brake, torque-off (STO), or protective stop. Real-world deployment requires certified industrial e-stop loops, certified safety laser scanners and hardware watchdogs.
 - **Timing figures are observations.** The container timing results come from an unprivileged virtual machine. They are not worst-case execution times, not a real-time guarantee, and not measurements on target hardware.
+- **Sim-time clock stall.** With `use_sim_time:=true`, a stalled `/clock` also stalls `self.get_clock().now()`, so the elapsed-time watchdogs cannot detect wall-clock silence during the freeze (see item 2 of the ROS 2 node limitations).
+- **10 Hz reaction budget.** In the 10 Hz profile, `lidar_stale_ms` (300 ms) exceeds the `t_react_ms` (160 ms) included in `d_stop`; a silent scan freeze can persist for up to 300 ms before `TRIP_SENSOR_INVALID` trips.
 - **Trust boundary.** Localhost is an assumed trusted process boundary. The UDP channels and ROS 2 topics are unauthenticated, and the gate does not defend against a hostile local process (see item 5 and item 6 of the ROS 2 node limitations).
-- **Measured velocity depends on `/odom`.** `/odom` and `/cmd_vel` are stamped at callback receipt time, not from source headers. `/odom` is only meaningful with closed-loop encoders (`open_loop=false` in `diff_drive_controller`) and cannot detect four-wheel locked skidding. `Twist` only; `TwistStamped` is unsupported.
+- **Measured velocity depends on `/odom`.** `/odom` and `/cmd_vel` are stamped at callback receipt time, not from source headers. `/odom` is only meaningful with closed-loop encoders (`open_loop=false` in `diff_drive_controller`) and cannot detect four-wheel locked skidding. `Twist` only; `TwistStamped` is unsupported, so the ROS 2 Jazzy `diff_drive_controller` needs an external `Twist`-to-`TwistStamped` bridge node.
 - **Geometry and sensing.** The obstacle filter is a single straight forward corridor (no curved swept-volume model). `LaserScan` metadata and REP-117 range bounds are validated, but `frame_id` is only checked as non-empty, a planar 2D lidar cannot distinguish an ideal absorber from open air, and a frozen scan republished with fresh stamps is not detected.
 - **No empirical Nav2 comparison.** The relationship to `nav2_collision_monitor` and the proposed layered topology are architectural; they have not been benchmarked or tested together.
 - **Standards are references only.** ISO 13849-1, ISO 13482 and ISO 3691-4 are used as informative design references. No conformity is claimed, and the hazard analysis is self-authored without independent review.
