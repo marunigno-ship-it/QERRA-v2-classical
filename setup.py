@@ -33,7 +33,7 @@ setup(
     zip_safe=True,
     maintainer="Marussa Metocharaki",
     maintainer_email="marunigno@gmail.com",
-    description="QERRA-v2 Classical: Three-Layer Autonomous Execution Firewall and Supervisory Gate",
+    description="QERRA-v2 Classical: Supervisory Gate (Layer 1A) and Human-State Reflex (Layer 1B) ROS 2 safety wrapper",
     license="Apache-2.0",
     tests_require=["pytest"],
     entry_points={
