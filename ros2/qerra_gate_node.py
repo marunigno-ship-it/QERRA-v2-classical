@@ -30,7 +30,7 @@ from gate.gate_core import (
 from gate.gate_ipc import DEFAULT_HSR_PORT
 from gate.gate_lidar import CorridorFilter, LidarPipeline
 from gate.gate_link import DEFAULT_STATE_PORT, create_state_sender, send_state
-from gate.gate_log import GateLogger, capture_harness_manifest
+from gate.gate_log import GateLogger, capture_harness_manifest, resolve_unique_log_path
 from ros2.hsr_receiver import HsrReceiver
 
 NODE_VERSION = "0.3.2"
@@ -112,7 +112,14 @@ def twist_to_wheel_speeds(
     w_left_radps = v_left / wheel_radius_m
     w_right_radps = v_right / wheel_radius_m
 
-    return int(round(w_left_radps * 1_000_000)), int(round(w_right_radps * 1_000_000))
+    try:
+        w_left_urad_s = round(w_left_radps * 1_000_000)
+        w_right_urad_s = round(w_right_radps * 1_000_000)
+        if not math.isfinite(w_left_urad_s) or not math.isfinite(w_right_urad_s):
+            raise ValueError("Computed wheel speeds exceed finite range.")
+        return int(w_left_urad_s), int(w_right_urad_s)
+    except (OverflowError, ArithmeticError) as exc:
+        raise ValueError(f"Velocities out of representable numeric range: {exc}") from exc
 
 
 def wheel_speeds_to_twist(
@@ -298,8 +305,37 @@ def process_laser_scan(
 
 
 # ----------------------------------------------------------------------------
-# Pure Fault Latch (Zero ROS 2 Dependencies)
+# Pure Flight-Log Initialization & Fault Latch (Zero ROS 2 Dependencies)
 # ----------------------------------------------------------------------------
+def open_node_flight_logger(
+    flight_log_path: str,
+    *,
+    run_id: str,
+    params: GateParams,
+    gate_version: str = GATE_CORE_VERSION,
+) -> Tuple[Optional[GateLogger], str, bool]:
+    """
+    Initializes a GateLogger for QerraGateNode.
+    If flight_log_path already exists and is non-empty, rotates to a unique
+    sibling path so restarts never append seq=0 onto an existing audit log.
+    Returns (logger, resolved_path, rotated).
+    """
+    cleaned = flight_log_path.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None, cleaned, False
+    resolved_path = resolve_unique_log_path(cleaned)
+    rotated = resolved_path != cleaned
+    manifest = capture_harness_manifest()
+    manifest["params"] = asdict(params)
+    logger = GateLogger(
+        filepath=resolved_path,
+        run_id=run_id,
+        gate_version=gate_version,
+        manifest=manifest,
+    )
+    return logger, resolved_path, rotated
+
+
 class NodeFaultLatch:
     """
     Pure-Python fault latch enforcing fail-closed persistence across control ticks.
@@ -554,14 +590,24 @@ if ROS2_AVAILABLE:
             self._flight_logger: Optional[GateLogger] = None
             self._log_write_failed: bool = False
             if self._flight_log_path and self._flight_log_path.lower() != "none":
-                manifest = capture_harness_manifest()
-                manifest["params"] = asdict(self._params)
-                self._flight_logger = GateLogger(
-                    filepath=self._flight_log_path,
-                    run_id=f"ros2_{self.get_name()}_{self._get_ros_time_us()}",
-                    gate_version=GATE_CORE_VERSION,
-                    manifest=manifest,
-                )
+                try:
+                    self._flight_logger, resolved_log_path, rotated = open_node_flight_logger(
+                        self._flight_log_path,
+                        run_id=f"ros2_{self.get_name()}_{self._get_ros_time_us()}",
+                        params=self._params,
+                        gate_version=GATE_CORE_VERSION,
+                    )
+                    if rotated:
+                        self.get_logger().warn(
+                            f"Existing non-empty flight log found at {self._flight_log_path!r}; "
+                            f"rotated to {resolved_log_path!r} to preserve SHA-256 chain integrity."
+                        )
+                    self._flight_log_path = resolved_log_path
+                except Exception as exc:
+                    self.get_logger().error(
+                        f"Failed to initialize flight log at {self._flight_log_path!r} (R-10): {exc}"
+                    )
+                    self._log_write_failed = True
 
             # Asynchronous HSR reflex telemetry receiver with stream monitor
             self._hsr_receiver = HsrReceiver(
@@ -653,7 +699,7 @@ if ROS2_AVAILABLE:
                     wheel_radius_m=self._wheel_radius_m,
                 )
                 self._proposal_invalid = False
-            except ValueError as exc:
+            except (ValueError, ArithmeticError) as exc:
                 self.get_logger().warn(f"Rejected invalid Twist proposal: {exc}")
                 self._latest_proposal = None
                 self._proposal_invalid = True
