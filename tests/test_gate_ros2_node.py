@@ -42,6 +42,7 @@ from ros2.qerra_gate_node import (
     ROS2_AVAILABLE,
     create_lidar_pipeline,
     format_gate_state_json,
+    open_node_flight_logger,
     process_laser_scan,
     require_ros2,
     twist_to_proposal,
@@ -107,6 +108,21 @@ class TestGateRos2Translators(unittest.TestCase):
             with self.subTest(angular_val=val):
                 with self.assertRaises(ValueError):
                     twist_to_proposal(seq=1, sim_stamp_us=100_000, linear_x_mps=0.20, angular_z_radps=val)
+
+    def test_extreme_twist_overflow_fail_closed(self) -> None:
+        """Verifies that extreme floats that overflow intermediate float multiplication fail closed with ValueError."""
+        extreme_values = [1e303, -1e303, 1e308, -1e308]
+        for val in extreme_values:
+            with self.subTest(linear_val=val):
+                with self.assertRaises(ValueError):
+                    twist_to_wheel_speeds(val, 0.0)
+                with self.assertRaises(ValueError):
+                    twist_to_proposal(seq=1, sim_stamp_us=100_000, linear_x_mps=val, angular_z_radps=0.0)
+            with self.subTest(angular_val=val):
+                with self.assertRaises(ValueError):
+                    twist_to_wheel_speeds(0.0, val)
+                with self.assertRaises(ValueError):
+                    twist_to_proposal(seq=1, sim_stamp_us=100_000, linear_x_mps=0.0, angular_z_radps=val)
 
     def test_proposal_invalid_inhibition_and_telemetry(self) -> None:
         """
@@ -429,6 +445,58 @@ class TestGateRos2Translators(unittest.TestCase):
         self.assertEqual(res.reason, Reason.TRIP_LOG_FAILURE)
         self.assertEqual(res.cmd_left_urad_s, 0)
         self.assertEqual(res.cmd_right_urad_s, 0)
+
+    def test_open_node_flight_logger_rotates_on_restart(self) -> None:
+        """Verifies that restarting QerraGateNode with an existing flight_log_path rotates instead of corrupting seq=0."""
+        params = get_live_gate_params(lidar_n_expected=5, hsr_required=False)
+        ranges = [2.0] * 5
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = os.path.join(tmpdir, "node_audit.jsonl")
+
+            # Disabled paths return None without creating files
+            lg_none, _, rot_none = open_node_flight_logger("none", run_id="r0", params=params)
+            self.assertIsNone(lg_none)
+            self.assertFalse(rot_none)
+
+            # First run: writes 3 ticks to base_path
+            logger1, path1, rot1 = open_node_flight_logger(base_path, run_id="run1", params=params)
+            self.assertFalse(rot1)
+            self.assertEqual(path1, base_path)
+            st1 = initial_state()
+            for tick in range(3):
+                sim_t = 100_000 + tick * 32_000
+                res = step(st1, params, GateInputs(sim_time_us=sim_t, ranges_m=ranges, lidar_stamp_us=sim_t))
+                st1 = res.state
+                logger1.append(res.record, wall_ns=sim_t * 1_000)
+            logger1.close()
+
+            # Second run (node restart with identical base_path): must rotate to .1.jsonl
+            logger2, path2, rot2 = open_node_flight_logger(base_path, run_id="run2", params=params)
+            self.assertTrue(rot2)
+            self.assertEqual(path2, os.path.join(tmpdir, "node_audit.1.jsonl"))
+            st2 = initial_state()
+            for tick in range(2):
+                sim_t = 200_000 + tick * 32_000
+                res = step(st2, params, GateInputs(sim_time_us=sim_t, ranges_m=ranges, lidar_stamp_us=sim_t))
+                st2 = res.state
+                logger2.append(res.record, wall_ns=sim_t * 1_000)
+            logger2.close()
+
+            # Both logs must pass cryptographic audit and bit-for-bit replay
+            audit1 = verify_log_file(path1)
+            self.assertTrue(audit1.is_valid, audit1.error_message)
+            self.assertEqual(audit1.total_records, 3)
+            ok1, cnt1, err1 = replay_log_file(path1, params)
+            self.assertTrue(ok1, err1)
+            self.assertEqual(cnt1, 3)
+
+            audit2 = verify_log_file(path2)
+            self.assertTrue(audit2.is_valid, audit2.error_message)
+            self.assertEqual(audit2.total_records, 2)
+            ok2, cnt2, err2 = replay_log_file(path2, params)
+            self.assertTrue(ok2, err2)
+            self.assertEqual(cnt2, 2)
 
 
 class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
