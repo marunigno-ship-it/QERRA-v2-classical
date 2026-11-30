@@ -3,16 +3,28 @@
 # Run from project root: python -m unittest tests.test_vectors
 # =====================================================
 
-import unittest
-import sys
 import os
+import sys
+import unittest
 
 # Ensure project root (one level up from this tests/ folder) is on the path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from classical_analyze import analyze_text
+try:
+    from classical_analyze import analyze_text
+
+    NLP_AVAILABLE = True
+    NLP_IMPORT_ERROR = None
+except ImportError as exc:
+    analyze_text = None
+    NLP_AVAILABLE = False
+    NLP_IMPORT_ERROR = repr(exc)
 
 
+@unittest.skipUnless(
+    NLP_AVAILABLE,
+    f"Requires SEMEV-12 NLP dependencies (sentence_transformers): {NLP_IMPORT_ERROR}",
+)
 class TestSEMEV12Vectors(unittest.TestCase):
 
     def test_v001_coherence(self):
