@@ -70,6 +70,7 @@ class Event:
     RESET_REJECTED_HAZARD = "RESET_REJECTED_HAZARD"
     RESET_REJECTED_NOT_READY = "RESET_REJECTED_NOT_READY"
     RESET_IGNORED_RUN = "RESET_IGNORED_RUN"
+    CLAMPED = "CLAMPED"
 
 
 # ----------------------------------------------------------------------------
@@ -230,9 +231,18 @@ def d_stop_mm(params: GateParams, v_mmps: int) -> int:
 
 
 def clamp_to_envelope(params: GateParams, left: int, right: int) -> Tuple[int, int]:
-    """AR-2 / R-05: clamp each wheel command into [w_min, w_max]."""
+    """AR-2 / R-05: Option A symmetric zero on reverse; proportional integer scaling above w_max."""
     lo, hi = params.w_min_urad_s, params.w_max_urad_s
-    return (min(max(left, lo), hi), min(max(right, lo), hi))
+    if left < lo or right < lo:
+        return (0, 0)
+    peak = max(left, right)
+    if peak > hi:
+        scaled_left = (left * hi) // peak
+        scaled_right = (right * hi) // peak
+        if scaled_left < lo or scaled_right < lo:
+            return (0, 0)
+        return (scaled_left, scaled_right)
+    return (left, right)
 
 
 def is_at_standstill(params: GateParams, left: Optional[int], right: Optional[int]) -> bool:
@@ -455,6 +465,12 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
         mode, clear_since, reason = Mode.TRIPPED, None, trip_reason
     elif mode == Mode.RUN:
         reason, cmd = Reason.PASS, clamped
+        if (
+            not proposal_inhibited
+            and held is not None
+            and clamped != (held.left_urad_s, held.right_urad_s)
+        ):
+            events.append(Event.CLAMPED)
     else:
         if mode == Mode.TRIPPED:
             # Standstill gate: dwell strictly requires confirmed physical standstill
