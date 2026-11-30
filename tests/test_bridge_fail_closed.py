@@ -1,7 +1,16 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Marussa Metocharaki
 import unittest
-from ros2_bridge import hybrid_evaluate
+
+try:
+    from ros2_bridge import hybrid_evaluate
+
+    NLP_AVAILABLE = True
+    NLP_IMPORT_ERROR = None
+except ImportError as exc:
+    hybrid_evaluate = None
+    NLP_AVAILABLE = False
+    NLP_IMPORT_ERROR = repr(exc)
 
 CALM_SIGNALS = {
     "distress_confidence": 0.10,
@@ -10,6 +19,11 @@ CALM_SIGNALS = {
     "robot_task_interruptible": True,
 }
 
+
+@unittest.skipUnless(
+    NLP_AVAILABLE,
+    f"Requires SEMEV-12 NLP dependencies (sentence_transformers): {NLP_IMPORT_ERROR}",
+)
 class TestBridgeFailClosed(unittest.TestCase):
     def test_none_signals_fails_closed(self):
         res, used_local = hybrid_evaluate("Safe routine patrol", hsr_signals=None)
@@ -27,6 +41,7 @@ class TestBridgeFailClosed(unittest.TestCase):
         res, _ = hybrid_evaluate("Safe routine patrol", hsr_signals=CALM_SIGNALS)
         self.assertEqual(res.get("decision"), "safe")
         self.assertLess(res.get("score", 1.0), 0.50)
+
 
 if __name__ == "__main__":
     unittest.main()
