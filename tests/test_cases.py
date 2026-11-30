@@ -1,9 +1,17 @@
 # =====================================================
 # QERRA-v2 Classical — Regression Test Suite
-# Run before every commit: python test_cases.py
+# Run before every commit: python -m tests.test_cases
 # =====================================================
 
-from ethical_core import evaluate_ethical_risk
+try:
+    from ethical_core import evaluate_ethical_risk
+
+    NLP_AVAILABLE = True
+    NLP_IMPORT_ERROR = None
+except ImportError as exc:
+    evaluate_ethical_risk = None
+    NLP_AVAILABLE = False
+    NLP_IMPORT_ERROR = repr(exc)
 
 # ── Colour output (no dependencies) ──────────────────────────────────────────
 GREEN  = "\033[92m"
@@ -141,8 +149,22 @@ TEST_CASES = [
 
 ]
 
+if not NLP_AVAILABLE:
+    import unittest
+
+    class TestSEMEV12GoldenCases(unittest.TestCase):
+        @unittest.skip(f"Requires SEMEV-12 NLP dependencies (sentence_transformers): {NLP_IMPORT_ERROR}")
+        def test_golden_cases_require_nlp(self):
+            pass
+
+
 # ── Runner ───────────────────────────────────────────────────────────────────
 def run_tests():
+    if not NLP_AVAILABLE:
+        raise SystemExit(
+            f"Cannot run SEMEV-12 regression suite: missing NLP dependencies ({NLP_IMPORT_ERROR})"
+        )
+
     print(f"\n{BOLD}QERRA-v2 Classical — Regression Suite (15 Test Cases){RESET}")
     print("=" * 65)
 
