@@ -19,7 +19,11 @@ from gate.gate_core import (
     initial_state, step,
 )
 from gate.gate_log import (
-    GateLogger, capture_harness_manifest, reconstruct_inputs, write_run_manifest,
+    GateLogger,
+    capture_harness_manifest,
+    reconstruct_inputs,
+    resolve_unique_log_path,
+    write_run_manifest,
 )
 from verify_log import replay_log_file, verify_log_file
 
@@ -553,6 +557,87 @@ class TestF5RecorderDefects(unittest.TestCase):
         # Verify hash chain verifies cleanly with manifest included
         res = verify_log_file(self.log_path)
         self.assertTrue(res.is_valid)
+
+
+class TestFlightLogRestartSafety(unittest.TestCase):
+    """Prevents appending seq=0 onto an existing non-empty flight log on restart."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.log_path = os.path.join(self.temp_dir.name, "restart_audit.jsonl")
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _sample_record(self) -> dict:
+        return {
+            "sim_time_us": 1_000_000,
+            "state": "RUN",
+            "reason": "PASS",
+            "events": [],
+            "proposal_seq": 1,
+            "proposal_age_us": 10_000,
+            "lidar_valid": True,
+            "lidar_min_mm": 2500,
+            "d_stop_mm": 350,
+            "obstacle_breach": False,
+            "hsr_status": "CLEAR",
+            "cmd_left_urad_s": 2_000_000,
+            "cmd_right_urad_s": 2_000_000,
+        }
+
+    def test_logger_refuses_nonempty_existing_file(self):
+        with GateLogger(self.log_path, run_id="RUN_FIRST") as logger:
+            for i in range(5):
+                rec = self._sample_record()
+                rec["sim_time_us"] = 1_000_000 + i * 32_000
+                logger.append(rec, wall_ns=1000 + i)
+
+        with self.assertRaises(FileExistsError):
+            GateLogger(self.log_path, run_id="RUN_SECOND")
+
+        # Original 5-record log must remain uncorrupted and valid
+        res = verify_log_file(self.log_path)
+        self.assertTrue(res.is_valid, res.error_message)
+        self.assertEqual(res.total_records, 5)
+        self.assertEqual(res.last_seq, 4)
+
+    def test_logger_allows_zero_byte_placeholder_file(self):
+        with open(self.log_path, "wb"):
+            pass
+        self.assertEqual(os.path.getsize(self.log_path), 0)
+
+        with GateLogger(self.log_path, run_id="RUN_EMPTY_PLACEHOLDER") as logger:
+            logger.append(self._sample_record(), wall_ns=1000)
+
+        res = verify_log_file(self.log_path)
+        self.assertTrue(res.is_valid, res.error_message)
+        self.assertEqual(res.total_records, 1)
+
+    def test_resolve_unique_log_path_rotates_cleanly(self):
+        # Missing file -> returned unchanged
+        self.assertEqual(resolve_unique_log_path(self.log_path), self.log_path)
+
+        # Empty file -> returned unchanged
+        with open(self.log_path, "wb"):
+            pass
+        self.assertEqual(resolve_unique_log_path(self.log_path), self.log_path)
+
+        # Non-empty file -> rotates to .1.jsonl
+        with GateLogger(self.log_path, run_id="RUN_1") as logger:
+            logger.append(self._sample_record(), wall_ns=1000)
+
+        rotated_1 = resolve_unique_log_path(self.log_path)
+        expected_1 = os.path.join(self.temp_dir.name, "restart_audit.1.jsonl")
+        self.assertEqual(rotated_1, expected_1)
+
+        # Occupy .1.jsonl -> rotates to .2.jsonl
+        with GateLogger(rotated_1, run_id="RUN_2") as logger:
+            logger.append(self._sample_record(), wall_ns=2000)
+
+        rotated_2 = resolve_unique_log_path(self.log_path)
+        expected_2 = os.path.join(self.temp_dir.name, "restart_audit.2.jsonl")
+        self.assertEqual(rotated_2, expected_2)
 
 
 if __name__ == "__main__":
