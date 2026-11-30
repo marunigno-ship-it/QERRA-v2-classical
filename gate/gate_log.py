@@ -8,7 +8,7 @@ Rules:
   - Canonical JSON: sort_keys=True, fixed separators (",", ":"), no NaNs.
   - SHA-256 Hash Chain: hash = SHA256(prev_hash_ascii + canonical_bytes_without_hash)
   - Genesis block: 64 zeros.
-  - Binary disk writes with b"\\n" to prevent Windows CRLF translation.
+  - Binary disk writes with b"\n" to prevent Windows CRLF translation.
   - Fsync after flush to guarantee durability on crash/power-loss.
   - Reconstructs GateInputs from log for deterministic replay.
   - Captures harness manifest chained into record 0 (V8).
@@ -85,6 +85,24 @@ def write_run_manifest(run_dir: str, manifest: Dict[str, Any]) -> str:
     return manifest_path
 
 
+def resolve_unique_log_path(filepath: str) -> str:
+    """
+    Returns filepath unchanged if it does not exist or is empty (0 bytes).
+    If filepath already exists and is non-empty, returns a collision-free
+    rotated sibling path ('<stem>.1<ext>', '<stem>.2<ext>', ...) so existing
+    SHA-256 audit logs are never overwritten or hash-chain corrupted.
+    """
+    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+        return filepath
+    root, ext = os.path.splitext(filepath)
+    idx = 1
+    while True:
+        candidate = f"{root}.{idx}{ext}"
+        if not os.path.exists(candidate) or os.path.getsize(candidate) == 0:
+            return candidate
+        idx += 1
+
+
 def reconstruct_inputs(record: Dict[str, Any]) -> GateInputs:
     """
     Reconstructs a GateInputs instance from a logged JSON record for deterministic replay.
@@ -150,6 +168,7 @@ class GateLogger:
     """
     Append-only, hash-chained log writer.
     Writes binary bytes to disk with LF line endings on all operating systems.
+    Refuses to initialize on an existing non-empty file to prevent seq=0 chain corruption.
     """
 
     def __init__(
@@ -166,6 +185,12 @@ class GateLogger:
         self.seq = 0
         self.prev_hash = GENESIS_HASH
         self._file = None
+
+        # Refuse to append seq=0 onto an existing non-empty audit log
+        if os.path.exists(self.filepath) and os.path.getsize(self.filepath) > 0:
+            raise FileExistsError(
+                f"Refusing to append seq=0 onto non-empty flight log: {self.filepath}"
+            )
 
         # Ensure target directory exists
         dirname = os.path.dirname(filepath)
