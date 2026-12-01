@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from gate.gate_config import get_live_gate_params
 from gate.gate_core import (
+    GATE_CORE_VERSION,
     GateInputs,
     GateState,
     Mode,
@@ -56,8 +57,9 @@ class TestGateRos2Translators(unittest.TestCase):
     """Verifies kinematic and lidar translators for the QERRA ROS 2 gate node."""
 
     def test_version_and_import_guard(self) -> None:
-        """Confirms node metadata and that require_ros2 fails loudly on Windows."""
-        self.assertEqual(NODE_VERSION, "0.3.2")
+        """Confirms node/core version metadata and that require_ros2 fails loudly on Windows."""
+        self.assertEqual(NODE_VERSION, "0.3.3")
+        self.assertEqual(GATE_CORE_VERSION, "0.6")
         self.assertEqual(DEFAULT_HSR_TOPIC, "/hsr/telemetry")
         if not ROS2_AVAILABLE:
             with self.assertRaises(RuntimeError):
