@@ -16,6 +16,10 @@ try:
     NLP_AVAILABLE = True
     NLP_IMPORT_ERROR = None
 except ImportError as exc:
+    if os.environ.get("QERRA_REQUIRE_NLP") == "1":
+        raise RuntimeError(
+            "QERRA_REQUIRE_NLP=1 is set, but classical_analyze / NLP dependencies failed to import"
+        ) from exc
     analyze_text = None
     NLP_AVAILABLE = False
     NLP_IMPORT_ERROR = repr(exc)
