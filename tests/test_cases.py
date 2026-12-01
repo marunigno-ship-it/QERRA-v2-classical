@@ -3,12 +3,18 @@
 # Run before every commit: python -m tests.test_cases
 # =====================================================
 
+import os
+
 try:
     from ethical_core import evaluate_ethical_risk
 
     NLP_AVAILABLE = True
     NLP_IMPORT_ERROR = None
 except ImportError as exc:
+    if os.environ.get("QERRA_REQUIRE_NLP") == "1":
+        raise RuntimeError(
+            "QERRA_REQUIRE_NLP=1 is set, but ethical_core / NLP dependencies failed to import"
+        ) from exc
     evaluate_ethical_risk = None
     NLP_AVAILABLE = False
     NLP_IMPORT_ERROR = repr(exc)
