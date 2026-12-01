@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Marussa Metocharaki
 """QERRA ROS 2 supervisory gate node.
 
-Provides standard ROS 2 node wrapping around the deterministic gate_core.py v0.4/v0.5
+Provides standard ROS 2 node wrapping around the deterministic gate_core.py v0.6
 engine, alongside pure-Python kinematic, lidar, and HSR reflex translators that
 execute independently on hosts without ROS 2 installed.
 """
@@ -33,7 +33,7 @@ from gate.gate_link import DEFAULT_STATE_PORT, create_state_sender, send_state
 from gate.gate_log import GateLogger, capture_harness_manifest, resolve_unique_log_path
 from ros2.hsr_receiver import HsrReceiver
 
-NODE_VERSION = "0.3.2"
+NODE_VERSION = "0.3.3"
 
 # PAL Robotics TIAGo base physical dimensions & kinematics
 DEFAULT_WHEEL_RADIUS_M: float = 0.098       # 98 mm radius
