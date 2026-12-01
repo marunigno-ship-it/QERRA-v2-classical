@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Marussa Metocharaki
+import os
 import unittest
 
 try:
@@ -8,6 +9,10 @@ try:
     NLP_AVAILABLE = True
     NLP_IMPORT_ERROR = None
 except ImportError as exc:
+    if os.environ.get("QERRA_REQUIRE_NLP") == "1":
+        raise RuntimeError(
+            "QERRA_REQUIRE_NLP=1 is set, but ros2_bridge / NLP dependencies failed to import"
+        ) from exc
     hybrid_evaluate = None
     NLP_AVAILABLE = False
     NLP_IMPORT_ERROR = repr(exc)
