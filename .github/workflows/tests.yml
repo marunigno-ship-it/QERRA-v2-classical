@@ -10,6 +10,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # Fail-closed guard: prevent silent NLP test skipping in CI
+      QERRA_REQUIRE_NLP: "1"
 
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +29,7 @@ jobs:
           pip install sentence-transformers fastapi uvicorn python-dotenv pydantic slowapi requests py_trees
           pip install -e . --no-deps
 
-      - name: Run Full Host Test Suite (211 tests)
+      - name: Run Full Host Test Suite
         env:
           PYTHONPATH: .
         run: |
