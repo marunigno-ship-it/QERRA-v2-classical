@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from gate.gate_config import get_live_gate_params
-from gate.gate_core import GateParams, initial_state, step
+from gate.gate_core import GATE_CORE_VERSION, GateParams, initial_state, step
 from gate.gate_log import (
     GENESIS_HASH,
     compute_record_hash,
@@ -405,6 +405,11 @@ def main():
             print("!" * 70)
             sys.exit(2)
 
+        # Check recorded gate engine version against active engine version
+        recorded_gate_version = manifest.get("gate_version") or manifest.get("gate_core_version")
+        if recorded_gate_version is not None and str(recorded_gate_version) != GATE_CORE_VERSION:
+            print(f"[REPLAY NOTICE] Engine version mismatch: log recorded under gate_core {recorded_gate_version}, active engine is {GATE_CORE_VERSION}.")
+
         # Compare replay parameters against today's live code defaults
         try:
             default_params = get_live_gate_params(lidar_n_expected=replay_params.lidar_n_expected)
@@ -427,6 +432,8 @@ def main():
         else:
             print("!" * 70)
             print(f"[REPLAY AUDIT FAILED] Replay diverged from recorded decision: {err}")
+            if recorded_gate_version is not None and str(recorded_gate_version) != GATE_CORE_VERSION:
+                print(f"  • Diagnostic: Log was recorded with gate_core {recorded_gate_version}, but replay engine is gate_core {GATE_CORE_VERSION}.")
             print("!" * 70)
             sys.exit(2)
 
