@@ -2,14 +2,23 @@
 import sys
 import os
 import time
-import py_trees
+import unittest
 
 # Ensure parent directory is in path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+# This is a standalone HIL demo script (run it directly: python tests/test_hil_simulation.py).
+# Its optional dependencies (py_trees, requests) are not part of the ROS 2 package
+# dependencies, so when they are missing the module is skipped instead of failing
+# collection under pytest / colcon test / unittest discover.
+try:
+    import py_trees
+    from qerra_standalone_remote_node import QerraConditionNode
+except ImportError as exc:
+    raise unittest.SkipTest(f"HIL demo requires optional dependencies: {exc}")
+
 from hsr.qerra_hsr import HSRInput, HSRStatus
 from hsr.hysteresis_wrapper import StabilizedHSR
-from qerra_standalone_remote_node import QerraConditionNode
 
 
 def run_comprehensive_hil_suite():
