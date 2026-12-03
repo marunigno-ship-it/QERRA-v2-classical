@@ -18,10 +18,20 @@ def generate_launch_description() -> LaunchDescription:
         default_value="/cmd_vel",
         description="Input topic for untrusted velocity proposals (e.g. from Nav2 or teleop)",
     )
+    cmd_vel_in_type_arg = DeclareLaunchArgument(
+        "cmd_vel_in_type",
+        default_value="twist",
+        description="Velocity proposal message type: 'twist' (geometry_msgs/Twist) or 'twist_stamped' (geometry_msgs/TwistStamped)",
+    )
     cmd_vel_out_arg = DeclareLaunchArgument(
         "cmd_vel_out",
         default_value="/cmd_vel_safe",
         description="Output topic for verified, fail-closed velocity setpoints to base controller",
+    )
+    cmd_vel_out_type_arg = DeclareLaunchArgument(
+        "cmd_vel_out_type",
+        default_value="twist",
+        description="Safe velocity output message type: 'twist' (geometry_msgs/Twist) or 'twist_stamped' (geometry_msgs/TwistStamped)",
     )
     scan_topic_arg = DeclareLaunchArgument(
         "scan_topic",
@@ -139,6 +149,8 @@ def generate_launch_description() -> LaunchDescription:
         emulate_tty=True,
         parameters=[
             {
+                "cmd_vel_in_type": ParameterValue(LaunchConfiguration("cmd_vel_in_type"), value_type=str),
+                "cmd_vel_out_type": ParameterValue(LaunchConfiguration("cmd_vel_out_type"), value_type=str),
                 "rate_hz": ParameterValue(LaunchConfiguration("rate_hz"), value_type=float),
                 "track_width_m": ParameterValue(LaunchConfiguration("track_width_m"), value_type=float),
                 "wheel_radius_m": ParameterValue(LaunchConfiguration("wheel_radius_m"), value_type=float),
@@ -171,7 +183,9 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription(
         [
             cmd_vel_in_arg,
+            cmd_vel_in_type_arg,
             cmd_vel_out_arg,
+            cmd_vel_out_type_arg,
             scan_topic_arg,
             odom_topic_arg,
             hsr_topic_arg,
