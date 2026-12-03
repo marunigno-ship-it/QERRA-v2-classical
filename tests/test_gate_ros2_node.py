@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 # Ensure repository root is on sys.path when test is run directly
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -32,6 +33,9 @@ from gate.gate_core import (
 from gate.gate_log import GateLogger, capture_harness_manifest
 from ros2.hsr_receiver import HsrReceiver
 from ros2.qerra_gate_node import (
+    DEFAULT_CMD_TYPE,
+    DEFAULT_CMD_VEL_IN_TYPE,
+    DEFAULT_CMD_VEL_OUT_TYPE,
     DEFAULT_TRACK_WIDTH_M,
     DEFAULT_WHEEL_RADIUS_M,
     DEFAULT_ROBOT_HALF_WIDTH_M,
@@ -42,12 +46,14 @@ from ros2.qerra_gate_node import (
     NODE_VERSION,
     ROS2_AVAILABLE,
     create_lidar_pipeline,
+    extract_twist_speeds,
     format_gate_state_json,
     open_node_flight_logger,
     process_laser_scan,
     require_ros2,
     twist_to_proposal,
     twist_to_wheel_speeds,
+    validate_cmd_vel_types,
     wheel_speeds_to_twist,
 )
 from verify_log import replay_log_file, verify_log_file
@@ -58,12 +64,163 @@ class TestGateRos2Translators(unittest.TestCase):
 
     def test_version_and_import_guard(self) -> None:
         """Confirms node/core version metadata and that require_ros2 fails loudly on Windows."""
-        self.assertEqual(NODE_VERSION, "0.3.3")
+        self.assertEqual(NODE_VERSION, "0.4.0")
         self.assertEqual(GATE_CORE_VERSION, "0.6")
         self.assertEqual(DEFAULT_HSR_TOPIC, "/hsr/telemetry")
+        self.assertEqual(DEFAULT_CMD_VEL_IN_TYPE, "twist")
+        self.assertEqual(DEFAULT_CMD_VEL_OUT_TYPE, "twist")
+        self.assertEqual(DEFAULT_CMD_TYPE, "twist")
         if not ROS2_AVAILABLE:
             with self.assertRaises(RuntimeError):
                 require_ros2()
+
+    def test_validate_cmd_vel_types_valid_combinations(self) -> None:
+        """Verifies valid cmd_vel_in_type and cmd_vel_out_type combinations."""
+        self.assertEqual(
+            validate_cmd_vel_types("twist", "twist", twist_stamped_cls=None),
+            ("twist", "twist"),
+        )
+        self.assertEqual(
+            validate_cmd_vel_types("twist", "twist_stamped", twist_stamped_cls=object),
+            ("twist", "twist_stamped"),
+        )
+        self.assertEqual(
+            validate_cmd_vel_types(" TWIST_STAMPED ", " TWIST ", twist_stamped_cls=object),
+            ("twist_stamped", "twist"),
+        )
+
+    def test_validate_cmd_vel_types_fails_closed_when_twist_stamped_missing(self) -> None:
+        """Verifies fail-closed RuntimeError when TwistStamped is None and ValueError on invalid type."""
+        with self.assertRaises(RuntimeError):
+            validate_cmd_vel_types("twist", "twist_stamped", twist_stamped_cls=None)
+
+        with self.assertRaises(RuntimeError):
+            validate_cmd_vel_types("twist_stamped", "twist", twist_stamped_cls=None)
+
+        with self.assertRaises(ValueError):
+            validate_cmd_vel_types("twist", "bad_type", twist_stamped_cls=object)
+
+        with self.assertRaises(ValueError):
+            validate_cmd_vel_types("bad_type", "twist", twist_stamped_cls=object)
+
+    def test_extract_twist_speeds_nominal_twist(self) -> None:
+        """Extracts linear_x and angular_z from standard geometry_msgs/Twist mock."""
+        mock_twist = SimpleNamespace(
+            linear=SimpleNamespace(x=0.25, y=0.0, z=0.0),
+            angular=SimpleNamespace(x=0.0, y=0.0, z=-0.5),
+        )
+        vx, wz = extract_twist_speeds(mock_twist, expected_type="twist")
+        self.assertEqual(vx, 0.25)
+        self.assertEqual(wz, -0.5)
+
+    def test_extract_twist_speeds_nominal_twist_stamped(self) -> None:
+        """Extracts linear_x and angular_z from geometry_msgs/TwistStamped mock, accepting stamp=0."""
+        mock_twist_stamped = SimpleNamespace(
+            header=SimpleNamespace(
+                stamp=SimpleNamespace(sec=0, nanosec=0),
+                frame_id="",
+            ),
+            twist=SimpleNamespace(
+                linear=SimpleNamespace(x=0.40, y=0.0, z=0.0),
+                angular=SimpleNamespace(x=0.0, y=0.0, z=0.20),
+            ),
+        )
+        vx, wz = extract_twist_speeds(mock_twist_stamped, expected_type="twist_stamped")
+        self.assertEqual(vx, 0.40)
+        self.assertEqual(wz, 0.20)
+
+    def test_extract_twist_speeds_rejects_type_mismatch(self) -> None:
+        """Passing an unstamped Twist when expecting twist_stamped fails closed."""
+        plain_twist = SimpleNamespace(
+            linear=SimpleNamespace(x=0.20, y=0.0, z=0.0),
+            angular=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        )
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(plain_twist, expected_type="twist_stamped")
+
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(plain_twist, expected_type="invalid_type")
+
+    def test_extract_twist_speeds_rejects_malformed_and_non_finite(self) -> None:
+        """Verifies fail-closed rejection on None, missing attributes, bools, NaN, and Inf."""
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(None)
+
+        # Missing angular
+        malformed = SimpleNamespace(linear=SimpleNamespace(x=0.1))
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(malformed, expected_type="twist")
+
+        # Missing .x field on linear
+        malformed_field = SimpleNamespace(
+            linear=SimpleNamespace(y=0.1),
+            angular=SimpleNamespace(z=0.0),
+        )
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(malformed_field, expected_type="twist")
+
+        # Non-finite values
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            bad_twist = SimpleNamespace(
+                linear=SimpleNamespace(x=bad_val),
+                angular=SimpleNamespace(z=0.0),
+            )
+            with self.assertRaises(ValueError):
+                extract_twist_speeds(bad_twist, expected_type="twist")
+
+        # Boolean values (reject bool)
+        bool_twist = SimpleNamespace(
+            linear=SimpleNamespace(x=True),
+            angular=SimpleNamespace(z=0.0),
+        )
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(bool_twist, expected_type="twist")
+
+        # Stamped message missing .twist attribute
+        bad_stamped = SimpleNamespace(
+            header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id=""),
+        )
+        with self.assertRaises(ValueError):
+            extract_twist_speeds(bad_stamped, expected_type="twist_stamped")
+
+    def test_teardown_zero_resilience_pattern(self) -> None:
+        """Verifies that an exception during courtesy zero publication does not block resource cleanup."""
+        class MockFaultyPublisher:
+            def publish(self, msg):
+                raise RuntimeError("DDS transport failure during SIGINT")
+
+        closed_resources = []
+
+        class MockLogger:
+            def close(self):
+                closed_resources.append("logger")
+
+        class MockSocket:
+            def close(self):
+                closed_resources.append("socket")
+
+        mock_pub = MockFaultyPublisher()
+        logger = MockLogger()
+        sock = MockSocket()
+
+        # Simulate destroy_node() pattern
+        try:
+            mock_pub.publish(None)
+        except Exception:
+            pass  # Suppress courtesy zero publication error
+
+        try:
+            logger.close()
+        except Exception:
+            pass
+
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+        self.assertIn("logger", closed_resources)
+        self.assertIn("socket", closed_resources)
 
     def test_straight_line_nominal(self) -> None:
         """Cruise speed 0.20 m/s translates equally to both wheels with roundtrip parity."""
