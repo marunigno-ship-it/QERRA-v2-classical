@@ -33,7 +33,12 @@ from gate.gate_link import DEFAULT_STATE_PORT, create_state_sender, send_state
 from gate.gate_log import GateLogger, capture_harness_manifest, resolve_unique_log_path
 from ros2.hsr_receiver import HsrReceiver
 
-NODE_VERSION = "0.3.3"
+NODE_VERSION = "0.4.0"
+
+# Command velocity message interface types ('twist' or 'twist_stamped')
+DEFAULT_CMD_VEL_IN_TYPE: str = "twist"
+DEFAULT_CMD_VEL_OUT_TYPE: str = "twist"
+DEFAULT_CMD_TYPE: str = "twist"  # Backward-compatible alias
 
 # PAL Robotics TIAGo base physical dimensions & kinematics
 DEFAULT_WHEEL_RADIUS_M: float = 0.098       # 98 mm radius
@@ -65,6 +70,11 @@ try:
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from geometry_msgs.msg import Twist
+    try:
+        from geometry_msgs.msg import TwistStamped
+    except (ImportError, AttributeError):
+        # Accommodates minimal environments or synthetic test mocks that define only Twist
+        TwistStamped = None
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import LaserScan
     from std_msgs.msg import String
@@ -77,6 +87,7 @@ except ImportError as exc:
     Node = object  # Fallback base class for linting on non-ROS hosts
     qos_profile_sensor_data = None
     Twist = None
+    TwistStamped = None
     Odometry = None
     LaserScan = None
     String = None
@@ -87,6 +98,72 @@ except ImportError as exc:
 # ----------------------------------------------------------------------------
 # Pure Kinematic Translators (Zero ROS 2 Dependencies)
 # ----------------------------------------------------------------------------
+def _is_real_number(x: Any) -> bool:
+    """Predicate: true for finite int/float, strictly rejecting bool."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def validate_cmd_vel_types(
+    cmd_vel_in_type: Any,
+    cmd_vel_out_type: Any,
+    *,
+    twist_stamped_cls: Any = None,
+) -> Tuple[str, str]:
+    """
+    Validates cmd_vel_in_type and cmd_vel_out_type parameters ('twist' or 'twist_stamped').
+    Fails closed with ValueError on invalid values, and RuntimeError if 'twist_stamped'
+    is configured when geometry_msgs.msg.TwistStamped is unavailable.
+    """
+    in_type = str(cmd_vel_in_type).strip().lower()
+    out_type = str(cmd_vel_out_type).strip().lower()
+    for param_name, param_val in [
+        ("cmd_vel_in_type", in_type),
+        ("cmd_vel_out_type", out_type),
+    ]:
+        if param_val not in ("twist", "twist_stamped"):
+            raise ValueError(
+                f"Invalid configuration: {param_name} must be 'twist' or 'twist_stamped', got {param_val!r}"
+            )
+        if param_val == "twist_stamped" and twist_stamped_cls is None:
+            raise RuntimeError(
+                f"Configuration error: {param_name}='twist_stamped' requires geometry_msgs.msg.TwistStamped, "
+                "which is not available in this environment."
+            )
+    return in_type, out_type
+
+
+def extract_twist_speeds(msg: Any, expected_type: str = "twist") -> Tuple[float, float]:
+    """
+    Extracts (linear_x_mps, angular_z_radps) from geometry_msgs/Twist
+    or geometry_msgs/TwistStamped based on expected_type.
+    Ignores header.stamp and frame_id (freshness is evaluated on receive time).
+    Fails closed with ValueError on None, missing attributes, bools, or non-finite values.
+    """
+    if msg is None:
+        raise ValueError("Velocity message cannot be None.")
+    if expected_type not in ("twist", "twist_stamped"):
+        raise ValueError(f"Unknown expected_type: {expected_type!r}")
+
+    try:
+        if expected_type == "twist_stamped":
+            twist_obj = msg.twist
+        else:
+            twist_obj = msg
+
+        linear = twist_obj.linear
+        angular = twist_obj.angular
+        lin_x = linear.x
+        ang_z = angular.z
+    except (AttributeError, TypeError) as exc:
+        raise ValueError(f"Malformed {expected_type} velocity message: {exc}") from exc
+
+    if not _is_real_number(lin_x) or not _is_real_number(ang_z):
+        raise ValueError(
+            f"Velocities must be finite real numbers (rejecting bool/nan/inf): lin_x={lin_x!r}, ang_z={ang_z!r}"
+        )
+    return float(lin_x), float(ang_z)
+
+
 def twist_to_wheel_speeds(
     linear_x_mps: float,
     angular_z_radps: float,
@@ -174,11 +251,6 @@ def twist_to_proposal(
 # ----------------------------------------------------------------------------
 # Pure Lidar Translators & Metadata Validation (Zero ROS 2 Dependencies)
 # ----------------------------------------------------------------------------
-def _is_real_number(x: Any) -> bool:
-    """Predicate: true for finite int/float, strictly rejecting bool."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-
-
 def validate_laserscan_metadata(
     msg: Any,
     expected_n: int,
@@ -488,6 +560,8 @@ if ROS2_AVAILABLE:
         def __init__(self) -> None:
             super().__init__("qerra_gate_node")
 
+            self.declare_parameter("cmd_vel_in_type", DEFAULT_CMD_VEL_IN_TYPE)
+            self.declare_parameter("cmd_vel_out_type", DEFAULT_CMD_VEL_OUT_TYPE)
             self.declare_parameter("rate_hz", 31.25)
             self.declare_parameter("track_width_m", DEFAULT_TRACK_WIDTH_M)
             self.declare_parameter("wheel_radius_m", DEFAULT_WHEEL_RADIUS_M)
@@ -504,6 +578,13 @@ if ROS2_AVAILABLE:
             self.declare_parameter("hsr_required", True)
             self.declare_parameter("standstill_required", False)
             self.declare_parameter("state_port", DEFAULT_STATE_PORT)
+
+            # Early parameter validation: fail closed before creating sockets or loggers
+            self._cmd_vel_in_type, self._cmd_vel_out_type = validate_cmd_vel_types(
+                self.get_parameter("cmd_vel_in_type").value,
+                self.get_parameter("cmd_vel_out_type").value,
+                twist_stamped_cls=TwistStamped,
+            )
 
             rate_hz = float(self.get_parameter("rate_hz").value)
             timer_period_s = 1.0 / rate_hz if rate_hz > 0.0 else 0.032
@@ -636,8 +717,11 @@ if ROS2_AVAILABLE:
             self._hsr_stamp_us: Optional[int] = None
 
             # Subscriptions
+            in_msg_type = TwistStamped if self._cmd_vel_in_type == "twist_stamped" else Twist
+            out_msg_type = TwistStamped if self._cmd_vel_out_type == "twist_stamped" else Twist
+
             self._sub_cmd = self.create_subscription(
-                Twist, "/cmd_vel", self._cmd_vel_callback, 10
+                in_msg_type, "/cmd_vel", self._cmd_vel_callback, 10
             )
             # Standard sensor-data profile (Best Effort + Volatile) for physical LiDAR interoperability
             self._sub_scan = self.create_subscription(
@@ -658,7 +742,7 @@ if ROS2_AVAILABLE:
                 )
 
             # Publishers
-            self._pub_cmd_safe = self.create_publisher(Twist, "/cmd_vel_safe", 10)
+            self._pub_cmd_safe = self.create_publisher(out_msg_type, "/cmd_vel_safe", 10)
             self._pub_state = self.create_publisher(String, "/gate/state", 10)
 
             # Deterministic Timer
@@ -666,6 +750,7 @@ if ROS2_AVAILABLE:
 
             self.get_logger().info(
                 f"QERRA Supervisory Gate Node v{NODE_VERSION} initialized. "
+                f"Cmd in/out: {self._cmd_vel_in_type} -> {self._cmd_vel_out_type} | "
                 f"Tick: {timer_period_s * 1000:.1f} ms | "
                 f"Lidar: {self._lidar_n_expected} beams, T={self._lidar_period_ms:.1f} ms, Stale={self._lidar_stale_ms:.1f} ms | "
                 f"t_react: {self._t_react_ms:.1f} ms ({self._t_react_us} us) | "
@@ -684,23 +769,43 @@ if ROS2_AVAILABLE:
             """
             return self.get_clock().now().nanoseconds // 1_000
 
-        def _cmd_vel_callback(self, msg: Twist) -> None:
+        def _publish_cmd_safe(self, linear_x: float, angular_z: float) -> None:
+            """Publishes safe velocities formatted as Twist or TwistStamped."""
+            if not rclpy.ok() or self._pub_cmd_safe is None:
+                return
+            try:
+                if self._cmd_vel_out_type == "twist_stamped":
+                    msg = TwistStamped()
+                    msg.header.stamp = self.get_clock().now().to_msg()
+                    msg.header.frame_id = ""
+                    msg.twist.linear.x = float(linear_x)
+                    msg.twist.angular.z = float(angular_z)
+                else:
+                    msg = Twist()
+                    msg.linear.x = float(linear_x)
+                    msg.angular.z = float(angular_z)
+                self._pub_cmd_safe.publish(msg)
+            except Exception:
+                pass
+
+        def _cmd_vel_callback(self, msg: Any) -> None:
             """Receives untrusted proposed velocities and builds a causal Proposal."""
             self._proposal_seq += 1
             now_us = self._get_ros_time_us()
             try:
+                lin_x, ang_z = extract_twist_speeds(msg, expected_type=self._cmd_vel_in_type)
                 self._latest_proposal = twist_to_proposal(
                     seq=self._proposal_seq,
                     sim_stamp_us=now_us,
-                    linear_x_mps=float(msg.linear.x),
-                    angular_z_radps=float(msg.angular.z),
+                    linear_x_mps=lin_x,
+                    angular_z_radps=ang_z,
                     session_id=1,
                     track_width_m=self._track_width_m,
                     wheel_radius_m=self._wheel_radius_m,
                 )
                 self._proposal_invalid = False
             except (ValueError, ArithmeticError) as exc:
-                self.get_logger().warn(f"Rejected invalid Twist proposal: {exc}")
+                self.get_logger().warn(f"Rejected invalid velocity proposal: {exc}")
                 self._latest_proposal = None
                 self._proposal_invalid = True
 
@@ -808,8 +913,7 @@ if ROS2_AVAILABLE:
             if self._fault_latch.is_latched:
                 if rclpy.ok():
                     try:
-                        zero_twist = Twist()
-                        self._pub_cmd_safe.publish(zero_twist)
+                        self._publish_cmd_safe(0.0, 0.0)
                         self._publish_fault_state()
                     except Exception:
                         pass
@@ -882,10 +986,7 @@ if ROS2_AVAILABLE:
                 if not rclpy.ok():
                     return
 
-                safe_twist = Twist()
-                safe_twist.linear.x = safe_linear_x
-                safe_twist.angular.z = safe_angular_z
-                self._pub_cmd_safe.publish(safe_twist)
+                self._publish_cmd_safe(safe_linear_x, safe_angular_z)
 
                 # Publish diagnostic state telemetry
                 state_msg = String()
@@ -926,14 +1027,27 @@ if ROS2_AVAILABLE:
                     pass
                 if rclpy.ok():
                     try:
-                        zero_twist = Twist()
-                        self._pub_cmd_safe.publish(zero_twist)
+                        self._publish_cmd_safe(0.0, 0.0)
                         self._publish_fault_state()
                     except Exception:
                         pass
 
         def destroy_node(self) -> bool:
-            """Releases HSR receiver, flight logger, and state sockets, cleaning up resources."""
+            """
+            Releases HSR receiver, flight logger, and state sockets, cleaning up resources.
+            Emits a best-effort courtesy zero command before socket teardown.
+            Safe to invoke multiple times (idempotent).
+            """
+            if getattr(self, "_destroyed_cleanly", False):
+                return True
+            self._destroyed_cleanly = True
+
+            if hasattr(self, "_pub_cmd_safe") and self._pub_cmd_safe is not None:
+                try:
+                    self._publish_cmd_safe(0.0, 0.0)
+                except Exception:
+                    pass
+
             if hasattr(self, "_flight_logger") and self._flight_logger is not None:
                 try:
                     self._flight_logger.close()
