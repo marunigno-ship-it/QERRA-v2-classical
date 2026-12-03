@@ -62,7 +62,8 @@ jobs:
 
           rosdep update
           cd ros2_ws
-          rosdep install --from-paths src/qerra_core --ignore-src -r -y --rosdistro jazzy
+          # Strict rosdep resolution (no -r): mirrors official build.ros2.org behavior
+          rosdep install --from-paths src/qerra_core --ignore-src -y --rosdistro jazzy
 
       - name: Verify workspace discovery and build qerra_core
         shell: bash
@@ -91,7 +92,9 @@ jobs:
           echo "[CI-TEST] Checking installed launch file at $PREFIX/share/qerra_core/launch/qerra_gate.launch.py"
           test -f "$PREFIX/share/qerra_core/launch/qerra_gate.launch.py"
           echo "[CI-TEST] Inspecting launch arguments via ros2 launch --show-args:"
-          ros2 launch qerra_core qerra_gate.launch.py --show-args
+          ros2 launch qerra_core qerra_gate.launch.py --show-args | tee /tmp/launch_args.txt
+          grep -q "cmd_vel_in_type" /tmp/launch_args.txt
+          grep -q "cmd_vel_out_type" /tmp/launch_args.txt
 
       - name: Verify live launch execution, remapping, and graceful termination
         shell: bash
@@ -258,6 +261,8 @@ jobs:
           rclpy.init()
           node = QerraGateNode()
           print(f'[CI-TEST] Successfully instantiated {node.get_name()} under real rclpy!')
+          assert node._cmd_vel_in_type == 'twist'
+          assert node._cmd_vel_out_type == 'twist'
           assert node._lidar_n_expected == 682
           assert node._hsr_required is True
           assert node._hsr_source == 'udp'
@@ -328,3 +333,82 @@ jobs:
           . ros2_ws/install/setup.bash
           cd ros2_ws/src/qerra_core
           python3 -m unittest -v tests/test_gate_ros2_nav2_exterior.py
+
+      - name: Verify live ros2 launch TwistStamped interface (cmd_vel_out_type:=twist_stamped)
+        shell: bash
+        env:
+          ROS_DOMAIN_ID: "19"
+        run: |
+          . /opt/ros/jazzy/setup.bash
+          . ros2_ws/install/setup.bash
+          cd /tmp
+
+          set +e
+          PYTHONUNBUFFERED=1 ros2 launch qerra_core qerra_gate.launch.py \
+            hsr_source:=none \
+            hsr_required:=false \
+            cmd_vel_in_type:=twist \
+            cmd_vel_out_type:=twist_stamped > /tmp/ros2_launch_stamped.log 2>&1 &
+          LAUNCH_PID=$!
+
+          timeout 12 ros2 topic echo --once /cmd_vel_safe > /tmp/stamped_safe.txt
+          ECHO_CODE=$?
+          TOPIC_INFO="$(ros2 topic info /cmd_vel_safe 2>&1 || true)"
+
+          kill -INT "$LAUNCH_PID" 2>/dev/null || true
+          for i in $(seq 1 80); do
+            if ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          if kill -0 "$LAUNCH_PID" 2>/dev/null; then
+            kill -TERM "$LAUNCH_PID" 2>/dev/null || true
+            sleep 1
+          fi
+          if kill -0 "$LAUNCH_PID" 2>/dev/null; then
+            kill -KILL "$LAUNCH_PID" 2>/dev/null || true
+          fi
+          wait "$LAUNCH_PID" 2>/dev/null
+          pkill -9 -f "[q]erra_gate_node" 2>/dev/null || true
+
+          echo "=== [CI-TEST] /tmp/ros2_launch_stamped.log ==="
+          cat /tmp/ros2_launch_stamped.log
+          echo "=== [CI-TEST] ros2 topic info /cmd_vel_safe ==="
+          echo "$TOPIC_INFO"
+          echo "=== [CI-TEST] /tmp/stamped_safe.txt ==="
+          cat /tmp/stamped_safe.txt
+
+          if [ "$ECHO_CODE" -ne 0 ] || [ ! -s /tmp/stamped_safe.txt ]; then
+            echo "[CI-TEST] FAILURE: Failed to capture /cmd_vel_safe TwistStamped message!"
+            exit 1
+          fi
+          if ! echo "$TOPIC_INFO" | grep -q "geometry_msgs/msg/TwistStamped"; then
+            echo "[CI-TEST] FAILURE: /cmd_vel_safe type is not geometry_msgs/msg/TwistStamped!"
+            exit 1
+          fi
+          if ! grep -qE "sec: [1-9][0-9]*" /tmp/stamped_safe.txt; then
+            echo "[CI-TEST] FAILURE: /cmd_vel_safe TwistStamped header.stamp.sec is zero or missing!"
+            exit 1
+          fi
+
+      - name: Run live TwistStamped interface integration tests in Jazzy
+        shell: bash
+        env:
+          ROS_DOMAIN_ID: "20"
+        run: |
+          . /opt/ros/jazzy/setup.bash
+          . ros2_ws/install/setup.bash
+          cd ros2_ws/src/qerra_core
+          python3 -m unittest -v tests/test_gate_ros2_twist_stamped.py
+
+      - name: Verify colcon test (Buildfarm pytest parity)
+        shell: bash
+        env:
+          ROS_DOMAIN_ID: "21"
+        run: |
+          . /opt/ros/jazzy/setup.bash
+          . ros2_ws/install/setup.bash
+          cd ros2_ws
+          colcon test --packages-select qerra_core --event-handlers console_direct+
+          colcon test-result --all --verbose
