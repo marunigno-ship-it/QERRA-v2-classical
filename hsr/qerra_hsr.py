@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Marussa Metocharaki
-
-
 """QERRA-HSR v0.1 — Core evaluation module.
 
 Pure Python, deterministic, zero ML.
@@ -14,8 +12,8 @@ import logging
 import math
 from typing import Any, Tuple
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+logger.addHandler(logging.NullHandler())
 
 
 # =====================================================
@@ -35,7 +33,7 @@ class HSRStatus(Enum):
 class HSRInput:
     """Normalized sensor signals from the robot's perception stack."""
     distress_confidence: float      # 0.0–1.0
-    persons_nearby_count: int       # upright, responsive humans nearby
+    persons_nearby_count: int       # upright, responsive humans nearby available to assist
     hazard_proximity_flag: bool
     robot_task_interruptible: bool  # affects HOW, never WHETHER
 
