@@ -34,6 +34,9 @@ from gate.hsr_telemetry import (
 # Keep published diagnostic text short and independent of untrusted wire data.
 MAX_REJECTION_REASON_CHARS = 64
 
+# Bounded queue ceiling for native in-memory topic ingestion (prevents unbounded RAM growth).
+DEFAULT_MAX_QUEUE_SIZE = 256
+
 
 class HsrReceiver:
     """Non-blocking HSR reflex telemetry receiver with stream freshness monitoring.
@@ -57,6 +60,7 @@ class HsrReceiver:
         sock: Optional[socket.socket] = None,
         max_age_us: int = 96_000,
         required_rebase_streak: int = 5,
+        max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
     ) -> None:
         self._port = port
         self._enabled = enabled
@@ -65,8 +69,9 @@ class HsrReceiver:
         self._owns_sock = sock is None and self._use_socket
         self._max_age_us = max_age_us
         self._required_rebase_streak = required_rebase_streak
+        self._max_queue_size = max(1, int(max_queue_size))
 
-        # In-memory queue for native topic ingestion
+        # In-memory bounded queue for native topic ingestion
         self._queue: List[Union[str, bytes]] = []
 
         self._stream_state = HSRStreamState()
@@ -90,6 +95,10 @@ class HsrReceiver:
     @property
     def port(self) -> int:
         return self._port
+
+    @property
+    def max_queue_size(self) -> int:
+        return self._max_queue_size
 
     @property
     def last_status(self) -> Optional[str]:
@@ -137,6 +146,9 @@ class HsrReceiver:
     def push(self, payload: Union[str, bytes]) -> None:
         """Push an in-memory payload (e.g. from a ROS 2 native topic callback)."""
         if not self._enabled:
+            return
+        if len(self._queue) >= self._max_queue_size:
+            self._record_rejection("queue_overflow")
             return
         self._queue.append(payload)
 
@@ -430,6 +442,19 @@ def _self_test() -> None:
     assert rx.packets_drained_total == drained_before_reset
     assert rx.packets_rejected_total == rejected_before_reset
     assert rx.last_rejection_reason == reason_before_reset
+
+    # 9. Bounded in-memory queue: capacity ceiling and overflow rejection.
+    rx_bounded = HsrReceiver(enabled=True, use_socket=False, max_queue_size=2)
+    assert rx_bounded.max_queue_size == 2
+    rx_bounded.push("packet_1")
+    rx_bounded.push("packet_2")
+    assert rx_bounded.packets_rejected_total == 0
+    # Third push exceeds ceiling of 2: must drop payload and record queue_overflow
+    rx_bounded.push("packet_3")
+    assert len(rx_bounded._queue) == 2
+    assert rx_bounded.packets_rejected_total == 1
+    assert rx_bounded.last_rejection_reason == "queue_overflow"
+    rx_bounded.close()
 
     rx.close()
     test_sock.close()
