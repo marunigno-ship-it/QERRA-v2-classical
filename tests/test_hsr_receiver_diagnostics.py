@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Marussa Metocharaki
-"""Standard-library tests for HSR UDP receiver diagnostics."""
+"""Standard-library tests for HSR UDP and topic receiver diagnostics."""
 from __future__ import annotations
 
 import json
@@ -184,6 +184,71 @@ class HsrReceiverDiagnosticsTests(unittest.TestCase):
         self.assertLessEqual(len(reason), MAX_REJECTION_REASON_CHARS)
         self.assertNotIn("UNTRUSTED", reason)
         self.assertEqual(reason, "invalid_telemetry")
+
+    def test_topic_queue_overflow_fails_closed_instead_of_emitting_clear(self):
+        receiver = HsrReceiver(enabled=True, use_socket=False)
+        self.assertEqual(receiver.max_queue_size, 256)
+
+        for i in range(1, 257):
+            receiver.push(
+                valid_payload(
+                    obs_id=i,
+                    t_obs_us=100_000 + i * 1_000,
+                    t_emit_us=100_100 + i * 1_000,
+                )
+            )
+        self.assertEqual(receiver.packets_rejected_total, 0)
+        self.assertFalse(receiver.queue_overflowed)
+
+        # Packet #257 (CRITICAL) overflows default 256-item ceiling
+        receiver.push(
+            valid_payload(
+                obs_id=257,
+                t_obs_us=357_000,
+                t_emit_us=357_100,
+                distress_permille=900,
+                state="CRITICAL",
+            )
+        )
+        self.assertEqual(receiver.packets_rejected_total, 1)
+        self.assertEqual(receiver.last_rejection_reason, "queue_overflow")
+        self.assertTrue(receiver.queue_overflowed)
+
+        # poll() must fail closed to (None, None) rather than returning CLEAR
+        status, stamp = receiver.poll(now_us=400_000)
+        self.assertEqual((status, stamp), (None, None))
+        self.assertFalse(receiver.queue_overflowed)
+        self.assertEqual(receiver.packets_drained_total, 256)
+
+        # Idle follow-up poll() must remain (None, None) rather than leaking stale CLEAR
+        self.assertEqual(receiver.poll(now_us=432_000), (None, None))
+
+        # Fresh advancing packet recovers cleanly
+        receiver.push(
+            valid_payload(
+                obs_id=258,
+                t_obs_us=460_000,
+                t_emit_us=461_000,
+            )
+        )
+        self.assertEqual(receiver.poll(now_us=462_000), ("CLEAR", 460_000))
+        receiver.close()
+
+    def test_topic_queue_overflow_clears_prior_held_clear_status(self):
+        receiver = HsrReceiver(enabled=True, use_socket=False, max_queue_size=2)
+        receiver.push(valid_payload(obs_id=1, t_obs_us=100_000, t_emit_us=101_000))
+        self.assertEqual(receiver.poll(now_us=102_000), ("CLEAR", 100_000))
+
+        # Fill ceiling and overflow with a third packet well inside 96 ms freshness window
+        receiver.push(valid_payload(obs_id=2, t_obs_us=105_000, t_emit_us=105_500))
+        receiver.push(valid_payload(obs_id=3, t_obs_us=106_000, t_emit_us=106_500))
+        receiver.push(b"{invalid_overflow_packet")
+
+        status, stamp = receiver.poll(now_us=110_000)
+        self.assertEqual((status, stamp), (None, None))
+        self.assertEqual(receiver.last_rejection_reason, "queue_overflow")
+        self.assertEqual(receiver.packets_rejected_total, 1)
+        receiver.close()
 
 
 if __name__ == "__main__":
