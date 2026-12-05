@@ -46,9 +46,9 @@ class HsrReceiver:
       2. In-memory pushed payloads (for ROS 2 native /hsr/telemetry topic subscription).
 
     Holds the latest valid HSR status and observation timestamp across ticks,
-    latching fail-closed on frozen frames or counter regressions. Datagram counters
-    and the most recent rejection category are process-lifetime diagnostics and
-    are intentionally preserved by reset().
+    latching fail-closed on frozen frames, counter regressions, or queue overflow.
+    Datagram counters and the most recent rejection category are process-lifetime
+    diagnostics and are intentionally preserved by reset().
     """
 
     def __init__(
@@ -73,6 +73,7 @@ class HsrReceiver:
 
         # In-memory bounded queue for native topic ingestion
         self._queue: List[Union[str, bytes]] = []
+        self._queue_overflowed: bool = False
 
         self._stream_state = HSRStreamState()
         self._last_status: Optional[str] = None
@@ -99,6 +100,10 @@ class HsrReceiver:
     @property
     def max_queue_size(self) -> int:
         return self._max_queue_size
+
+    @property
+    def queue_overflowed(self) -> bool:
+        return self._queue_overflowed
 
     @property
     def last_status(self) -> Optional[str]:
@@ -149,6 +154,7 @@ class HsrReceiver:
             return
         if len(self._queue) >= self._max_queue_size:
             self._record_rejection("queue_overflow")
+            self._queue_overflowed = True
             return
         self._queue.append(payload)
 
@@ -291,6 +297,25 @@ class HsrReceiver:
             required_streak=self._required_rebase_streak,
         )
 
+        # Fail closed on topic queue overflow so dropped frames cannot mask CRITICAL behind CLEAR.
+        if self._queue_overflowed:
+            self._queue_overflowed = False
+            if self._queue:
+                self._queue.clear()
+            self._stream_state = HSRStreamState(
+                last_seen_obs_id=self._stream_state.last_seen_obs_id,
+                last_seen_t_obs_us=self._stream_state.last_seen_t_obs_us,
+                frozen_latched=self._stream_state.frozen_latched,
+                rebase_in_progress=self._stream_state.rebase_in_progress,
+                rebase_streak=self._stream_state.rebase_streak,
+                rebase_start_t_obs_us=self._stream_state.rebase_start_t_obs_us,
+                last_valid_status=None,
+                last_valid_stamp_us=None,
+            )
+            self._last_status = None
+            self._last_stamp_us = None
+            return None, None
+
         self._last_status = status
         self._last_stamp_us = stamp
         return self._last_status, self._last_stamp_us
@@ -298,6 +323,7 @@ class HsrReceiver:
     def reset(self) -> None:
         """Reset stream state without erasing process-lifetime diagnostics."""
         self.flush()
+        self._queue_overflowed = False
         self._stream_state = HSRStreamState()
         self._last_status = None
         self._last_stamp_us = None
@@ -305,6 +331,7 @@ class HsrReceiver:
     def close(self) -> None:
         """Release the UDP socket and clear in-memory buffers."""
         self._queue.clear()
+        self._queue_overflowed = False
         if self._owns_sock and self._sock is not None:
             try:
                 self._sock.close()
@@ -443,17 +470,43 @@ def _self_test() -> None:
     assert rx.packets_rejected_total == rejected_before_reset
     assert rx.last_rejection_reason == reason_before_reset
 
-    # 9. Bounded in-memory queue: capacity ceiling and overflow rejection.
+    # 9. Bounded in-memory queue: overflow must fail closed on poll() (never emit CLEAR).
     rx_bounded = HsrReceiver(enabled=True, use_socket=False, max_queue_size=2)
     assert rx_bounded.max_queue_size == 2
-    rx_bounded.push("packet_1")
-    rx_bounded.push("packet_2")
+    p1 = json.dumps({
+        "obs_id": 1, "t_obs_us": 300_000, "t_emit_us": 301_000,
+        "distress_permille": 0, "state": "CLEAR", "hazard_proximity": False, "persons_nearby_count": 2,
+    })
+    p2 = json.dumps({
+        "obs_id": 2, "t_obs_us": 332_000, "t_emit_us": 333_000,
+        "distress_permille": 0, "state": "CLEAR", "hazard_proximity": False, "persons_nearby_count": 2,
+    })
+    p3_crit = json.dumps({
+        "obs_id": 3, "t_obs_us": 364_000, "t_emit_us": 365_000,
+        "distress_permille": 900, "state": "CRITICAL", "hazard_proximity": False, "persons_nearby_count": 2,
+    })
+    rx_bounded.push(p1)
+    rx_bounded.push(p2)
     assert rx_bounded.packets_rejected_total == 0
-    # Third push exceeds ceiling of 2: must drop payload and record queue_overflow
-    rx_bounded.push("packet_3")
+    assert rx_bounded.queue_overflowed is False
+    rx_bounded.push(p3_crit)
     assert len(rx_bounded._queue) == 2
     assert rx_bounded.packets_rejected_total == 1
     assert rx_bounded.last_rejection_reason == "queue_overflow"
+    assert rx_bounded.queue_overflowed is True
+
+    # poll() must fail closed to (None, None) instead of returning CLEAR from p1/p2
+    assert rx_bounded.poll(now_us=366_000) == (None, None)
+    assert rx_bounded.queue_overflowed is False
+    # Idle follow-up poll() must stay (None, None) rather than leaking stale CLEAR
+    assert rx_bounded.poll(now_us=398_000) == (None, None)
+    # Fresh advancing packet recovers cleanly
+    p4_clear = json.dumps({
+        "obs_id": 4, "t_obs_us": 430_000, "t_emit_us": 431_000,
+        "distress_permille": 0, "state": "CLEAR", "hazard_proximity": False, "persons_nearby_count": 2,
+    })
+    rx_bounded.push(p4_clear)
+    assert rx_bounded.poll(now_us=432_000) == (HSR_CLEAR, 430_000)
     rx_bounded.close()
 
     rx.close()
