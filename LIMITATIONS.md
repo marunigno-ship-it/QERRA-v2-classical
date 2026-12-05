@@ -1,7 +1,7 @@
 # LIMITATIONS of QERRA-v2 Classical
 
-**Last updated:** 1 December 2026  
-**Engine version:** Gate Core v0.6 + QERRA-HSR v0.1 + HSR Telemetry Contract v0.4.0 + ROS 2 Node v0.3.3 (Package metadata v2.5.0)
+**Last updated:** 5 December 2026  
+**Engine version:** Gate Core v0.6 + QERRA-HSR v0.1 + HSR Telemetry Contract v0.4.0 + ROS 2 Node v0.4.0 (Package metadata v2.5.0)
 
 This document is maintained with full transparency as part of QERRA's
 commitment to explainability. The same honesty that applies to the system's
@@ -63,7 +63,10 @@ posture, gait, or sensor data. Operational Design Domain (ODD) profiles are
 configuration slots; only the default profile is exercised in simulation and
 CI. No claim is made about real-distress detection, false-alarm rate, or miss
 rate. Furthermore, the HSR telemetry packet carries **no metric distance** to
-the human subject.
+the human subject, and `persons_nearby_count` (intended as upright, responsive
+humans nearby available to assist) is an unauthenticated producer assertion:
+at `450–749` permille distress, overcounting (`>= 2`) downgrades `CRITICAL` to
+`MONITOR`, which imposes no speed cap inside `Mode.RUN`.
 
 **`MONITOR` state imposes no velocity cap in `Mode.RUN`.**
 In `gate_core.py` v0.6 and `QerraGateNode`, `hsr_status == "MONITOR"` acts
@@ -89,6 +92,29 @@ Because rejected datagrams are dropped rather than immediately latching
 `TRIP_HSR_INVALID`, a live producer interleaving valid `CLEAR` packets with
 contradictory packets continues holding `CLEAR`; isolation of persistent
 contract failures relies on the 96 ms staleness watchdog if valid frames cease.
+
+**Bounded ROS topic HSR queue & fail-closed overflow handling (`gate/hsr_receiver.py`).**
+When `hsr_source="topic"`, `HsrReceiver.push()` enforces a bounded in-memory
+ceiling (`DEFAULT_MAX_QUEUE_SIZE = 256` payloads) rather than growing without
+limit in RAM. If an ingestion burst exceeds 256 queued payloads before
+`poll()`, excess payloads are dropped, `packets_rejected_total` increments
+with `last_rejection_reason = "queue_overflow"`, and `poll()` clears any held
+`CLEAR` state and returns `(None, None)` until a newer valid packet arrives. When `hsr_required=True`,
+this trips the Gate fail-closed (`TRIP_HSR_INVALID`) and requires an explicit
+operator reset rather than silently discarding a trailing `CRITICAL` payload.
+
+**`StabilizedHSR` wrapper hysteresis asymmetry and call-gap dwell (`hsr/hysteresis_wrapper.py`).**
+The upstream `StabilizedHSR` wrapper (used by `ros2_bridge.py` and Webots
+controllers, not by `QerraGateNode`) applies `MONITOR_EXIT_THRESHOLD = 0.35`
+only when stepping down from `MONITOR`. When de-escalating from `CRITICAL`
+under a reading such as `0.40` (with `persons_nearby_count >= 2`), raw
+`evaluate_hsr()` returns `CLEAR` and `StabilizedHSR` transitions to `CLEAR`
+after `DWELL_SECONDS = 1.0 s`, whereas starting from `MONITOR` holds `0.40`
+at `MONITOR`. This asymmetry is preserved intentionally to avoid nuisance
+reset locks under mild `0.36–0.44` noise after recovery. Additionally, the
+1.0 s dwell checks elapsed monotonic time between evaluations without
+requiring continuous high-rate samples, allowing widely spaced calls on
+request-driven bridges (`ros2_bridge.py`).
 
 **Perception stream monitor sequence-only scope (Gap 4.4).**
 The Layer 1B perception stream monitor (`step_hsr_stream`) validates frame
@@ -204,7 +230,7 @@ infrastructure resource constraint, not an engine algorithmic delay.
 **Localhost is an assumed trusted process boundary (Section 4.6).**
 Localhost UDP ports (5005, 5006, 5007, 5008, 5009) and ROS 2 topics are unauthenticated and unencrypted. QERRA does not defend against hostile local processes running under the same OS user. Two concrete vulnerabilities have been proven through executable unit tests (`tests/test_adversarial_hsr.py`):
 1. **Masked-distress re-arm exploit (Section 4.6a):** If a legitimate perception producer is silenced after a real distress stop, an unauthenticated local attacker can transmit a counter regression (`obs_id = 0`), supply 5 clean ticks spaced to reach $\ge 160\text{ ms}$ elapsed dwell, maintain `CLEAR` for the 1.0 s Gate dwell, and issue an operator reset string (`"operator"`). The Gate returns to `Mode.RUN` despite genuine distress having occurred. (Verified in `test_adversarial_masked_distress_rearm_succeeds_without_auth`).
-2. **Ingestion buffer crowding exploit (Section 4.6b):** Ingestion from UDP sockets is bounded by `MAX_DRAIN_PER_CALL = 256` datagrams per tick. If an attacker floods $\ge 260$ valid `CLEAR` datagrams into the socket queue, a trailing legitimate `CRITICAL` datagram is left unread in the OS buffer, delaying the protective stop across control cycles. (Verified in `test_adversarial_flood_above_max_drain_delays_critical`).
+2. **Ingestion buffer crowding exploit (Section 4.6b):** Ingestion from UDP sockets is bounded by `MAX_DRAIN_PER_CALL = 256` datagrams per tick. If an attacker floods $\ge 260$ valid `CLEAR` datagrams into the UDP socket queue, a trailing legitimate `CRITICAL` datagram is left unread in the OS buffer, delaying the protective stop across control cycles. (Verified in `test_adversarial_flood_above_max_drain_delays_critical`). On the in-memory ROS topic pathway (`hsr_source="topic"`), `HsrReceiver` caps its queue at `256` payloads and makes `poll()` return `(None, None)` until a newer valid packet arrives on `"queue_overflow"`, tripping the Gate when `hsr_required=True` rather than silently discarding a trailing `CRITICAL` payload while returning `CLEAR`.
 3. **Actuator authority non-claim in ROS 2:** The ROS 2 DDS transport does not enforce sole-publisher authority. Any local node publishing to `/cmd_vel_safe` bypasses the supervisory gate entirely. SROS2 permissions and OS-level containerization are required to enforce write authority.
 
 ---
@@ -218,14 +244,14 @@ to serialize subscription callbacks (`_cmd_vel_callback`, `_odom_callback`, `_sc
 inside a `MultiThreadedExecutor` with callbacks split across separate callback groups or inside a `ReentrantCallbackGroup` creates concurrent read/write races on
 `_latest_proposal`, `_meas_left_urad_s`, `_meas_right_urad_s`, `_odom_stamp_us`, `_latest_ranges`, and `_reset_requested`.
 
-**Twist interface lacks planner generation timestamp & `/odom` receipt-time stamping.**
-`QerraGateNode` subscribes to standard `geometry_msgs/msg/Twist` on `/cmd_vel` and `nav_msgs/msg/Odometry` on `/odom`. Because `Twist` carries no header stamp, the node assigns `sim_stamp_us = now_us` upon message receipt. Similarly, `_odom_callback()` stamps `_odom_stamp_us = self._get_ros_time_us()` upon receipt and checks `0 <= now_us - _odom_stamp_us <= 100_000` (failing closed to `None` on staleness or backward clock jump). Consequently, the watchdogs measure transport and callback delay at the Gate, not compute lag inside the upstream planner or hardware encoder capture delay. Additionally, when `standstill_required=True`, an open-loop `/odom` publisher (`diff_drive_controller` with `open_loop=true`) reflects commanded velocity rather than true wheel motion.
+**Proposal stamping & `/odom` receipt-time stamping.**
+`QerraGateNode` subscribes to `geometry_msgs/msg/Twist` or `geometry_msgs/msg/TwistStamped` on `/cmd_vel` (selected via `cmd_vel_in_type`, default `"twist"`) and `nav_msgs/msg/Odometry` on `/odom`. Because `Twist` carries no header stamp—and `TwistStamped` `header.stamp` / `frame_id` are ignored at the gate boundary—the node assigns `sim_stamp_us = now_us` upon message receipt. Similarly, `_odom_callback()` stamps `_odom_stamp_us = self._get_ros_time_us()` upon receipt and checks `0 <= now_us - _odom_stamp_us <= 100_000` (failing closed to `None` on staleness or backward clock jump). Consequently, the watchdogs measure transport and callback delay at the Gate, not compute lag inside the upstream planner or hardware encoder capture delay. Additionally, when `standstill_required=True`, an open-loop `/odom` publisher (`diff_drive_controller` with `open_loop=true`) reflects commanded velocity rather than true wheel motion.
 
 **Non-finite (`NaN`/`Inf`) and overflowing `Twist` commands trigger temporary command inhibition (mitigated; residual alternating chattering boundary).**
 In `_cmd_vel_callback()`, non-finite `Twist` values (`NaN` or `Inf`) and extreme finite floats that overflow integer micro-radian conversion (e.g. `1e303`) are caught via `(ValueError, ArithmeticError)`, log a warning, set `_latest_proposal = None`, and flag `proposal_invalid=True` for the next `step()` cycle. `gate_core.step()` records `Event.MSG_REJECTED_INVALID`, sets `proposal_inhibited=True`, and immediately clamps the commanded wheel velocity to `(0, 0)` in `Mode.RUN` without refreshing `held.sim_stamp_us`. Inhibition persists across inter-tick silence until a fresh, finite proposal arrives; if valid proposals do not resume within `t_watch_us` ($150\text{ ms}$), the watchdog escalates to `Mode.TRIPPED` (`TRIP_PROPOSER_STALE`). **Residual boundaries:** (1) commanding `(0, 0)` is a software setpoint, not an instantaneous physical stop; and (2) rapid alternating valid/invalid proposals (`Valid -> NaN -> Valid`) refresh the proposal timestamp on each valid frame, preventing watchdog escalation while alternating between commanded motion and zero output.
 
-**No zero command on node termination.**
-In `QerraGateNode.destroy_node()`, network sockets and flight logger file descriptors are cleanly closed, but no final zero-velocity command is published to `/cmd_vel_safe`. Actuator safety upon node death depends entirely on downstream base controller command watchdogs.
+**Best-effort zero command on node termination.**
+In `QerraGateNode.destroy_node()`, the node makes a best-effort attempt to publish one zero command (ignoring publish errors; delivery is not guaranteed if the ROS context already shut down on SIGINT, and no test asserts that it arrives) before closing network sockets and flight logger file descriptors. Actuator safety upon node death or abrupt termination depends entirely on downstream base controller command watchdogs.
 
 **Synchronous disk `fsync` inside the 32 ms tick (Requirement R-10).**
 When `flight_log_path` is enabled, `GateLogger.append()` executes synchronous `os.fsync()` inside `_tick_callback()`. On spinning disks, saturated SSDs, or virtualized storage, an `fsync` blocking longer than 32 ms delays subsequent control cycles without raising an error.
@@ -239,8 +265,8 @@ Offline verification (`verify_log.py --replay`) instantiates `GateParams` direct
 **LaserScan metadata validation & REP-117 bounds (v0.3.2 / Phase 3A & 3B).**
 In `_scan_callback()`, incoming `sensor_msgs/LaserScan` messages are validated via `validate_laserscan_metadata()` against a 10-point structural and physical invariant checklist (`metadata_missing`, `beam_count_mismatch`, `stamp_invalid`, `frame_id_invalid`, `angle_increment_invalid`, `angle_bounds_invalid`, `fov_mismatch`, `angle_increment_inconsistent`, `scan_not_centered`, `range_limits_invalid`) and REP-117 range bounds (`range_min`, `range_max`). Malformed metadata, non-positive/`NaN`/`-inf` readings, forward-corridor readings below `range_min` (mapped to `NaN` in `CorridorFilter`), or scans leaving fewer than `min_raw_lidar_returns` (`5`) valid returns within `[range_min, range_max]` fail closed (`TRIP_SENSOR_INVALID`). By contrast, lateral readings below `range_min` (outside the forward corridor) and readings above `range_max` are masked to `+inf` ("no return") and excluded from `raw_valid_points`.
 
-**`TwistStamped` adapter requirement for ROS 2 Jazzy `diff_drive_controller`.**
-`QerraGateNode` subscribes to and publishes unstamped `geometry_msgs/msg/Twist`. In ROS 2 Jazzy, `ros2_control`'s `diff_drive_controller` defaults to `geometry_msgs/msg/TwistStamped`; integrating `qerra_core` against a stamped controller requires either configuring `use_stamped_vel: false` (where supported) or deploying an external `Twist`-to-`TwistStamped` relay node.
+**Untested live `diff_drive_controller` integration (`TwistStamped`).**
+`QerraGateNode` v0.4.0 natively supports both `geometry_msgs/msg/Twist` and `geometry_msgs/msg/TwistStamped` independently on input and output (`cmd_vel_in_type`, `cmd_vel_out_type`; default `"twist"`), covered by `tests/test_gate_ros2_twist_stamped.py` under real `rclpy`. However, `TwistStamped` output uses the node's own ROS clock stamp (empty `frame_id`, ignoring incoming `header.stamp`), and end-to-end integration against a running `ros2_control` `diff_drive_controller` has not been tested.
 
 **`/clock` stall behavior under `use_sim_time=true`.**
 When running with `use_sim_time:=true`, `self.get_clock().now()` is driven exclusively by `/clock`. If simulation pauses or `/clock` stops publishing, `now_us` stops advancing and elapsed-time watchdogs (`t_watch_us`, `t_stale_us`, `t_hsr_stale_us`, and `/odom` 100 ms staleness) cannot detect wall-clock silence while `/clock` is stalled.
