@@ -481,6 +481,10 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
                     clear_since = now
                 if now - clear_since >= params.t_dwell_us and hsr_dwell_ok:
                     mode = Mode.AWAITING_RESET
+        elif mode == Mode.AWAITING_RESET and params.standstill_required and not standstill_ok:
+            # Standstill lost after the dwell: cancel reset and start the dwell over.
+            mode = Mode.TRIPPED
+            clear_since = None
         reason = Reason.LATCHED_AWAIT_RESET if mode == Mode.AWAITING_RESET else Reason.LATCHED_DWELL
 
     # 8. reset handling (AR-4, R-07)
