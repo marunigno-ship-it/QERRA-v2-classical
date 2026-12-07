@@ -572,7 +572,7 @@ class TestT10LatchAndReset(unittest.TestCase):
         for _ in range(3):
             r = h.tick(ranges=NEAR)
             self.assertEqual(r.reason, Reason.TRIP_OBSTACLE)
-            self.assertEqual((r.cmd_left_urad_s, res_cmd := (r.cmd_left_urad_s, r.cmd_right_urad_s))[0], 0)
+            self.assertEqual((res_cmd := (r.cmd_left_urad_s, r.cmd_right_urad_s))[0], 0)
 
 
 # ----------------------------------------------------------------------------
@@ -1202,6 +1202,117 @@ class TestStandstillDwellQualification(unittest.TestCase):
         res = step(state, self.params, inp)
         self.assertEqual(res.state.mode, Mode.TRIPPED)
         self.assertIsNone(res.state.clear_since_us)
+
+    def _reach_awaiting_reset(self):
+        """Stopped wheels, clear corridor, until reset is armed. Returns (state, now)."""
+        state = GateState(mode=Mode.TRIPPED, last_tick_us=100_000)
+        now = 100_000
+        for _ in range(40):
+            now += DT
+            inp = GateInputs(
+                sim_time_us=now,
+                proposal=Proposal(seq=1, sim_stamp_us=now, left_urad_s=W, right_urad_s=W),
+                ranges_m=[5.0] * N,
+                lidar_stamp_us=now,
+                raw_valid_points=5,
+                meas_left_urad_s=0,
+                meas_right_urad_s=0,
+            )
+            res = step(state, self.params, inp)
+            state = res.state
+            if state.mode == Mode.AWAITING_RESET:
+                return state, now
+        raise AssertionError("never reached AWAITING_RESET")
+
+    def test_resumed_motion_after_reset_armed_restarts_dwell(self):
+        """Wheels moving again after the dwell cancel reset and the wait starts over."""
+        state, now = self._reach_awaiting_reset()
+        now += DT
+        res = step(state, self.params, GateInputs(
+            sim_time_us=now,
+            proposal=Proposal(seq=1, sim_stamp_us=now, left_urad_s=W, right_urad_s=W),
+            ranges_m=[5.0] * N,
+            lidar_stamp_us=now,
+            raw_valid_points=5,
+            meas_left_urad_s=self.moving_wheels[0],
+            meas_right_urad_s=self.moving_wheels[1],
+            reset_source=RESET_SOURCE_OPERATOR,
+        ))
+        self.assertEqual(res.state.mode, Mode.TRIPPED)
+        self.assertIsNone(res.state.clear_since_us)
+        self.assertEqual(res.reason, Reason.LATCHED_DWELL)
+        self.assertIn(Event.RESET_REJECTED_NOT_READY, res.events)
+        self.assertNotEqual(res.reason, Reason.RESET_ACCEPTED)
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
+
+        state = res.state
+        for _ in range(10):
+            now += DT
+            res = step(state, self.params, GateInputs(
+                sim_time_us=now,
+                proposal=Proposal(seq=1, sim_stamp_us=now, left_urad_s=W, right_urad_s=W),
+                ranges_m=[5.0] * N,
+                lidar_stamp_us=now,
+                raw_valid_points=5,
+                meas_left_urad_s=0,
+                meas_right_urad_s=0,
+                reset_source=RESET_SOURCE_OPERATOR,
+            ))
+            state = res.state
+            self.assertEqual(state.mode, Mode.TRIPPED)
+            self.assertNotEqual(res.reason, Reason.RESET_ACCEPTED)
+
+        for _ in range(40):
+            now += DT
+            res = step(state, self.params, GateInputs(
+                sim_time_us=now,
+                proposal=Proposal(seq=1, sim_stamp_us=now, left_urad_s=W, right_urad_s=W),
+                ranges_m=[5.0] * N,
+                lidar_stamp_us=now,
+                raw_valid_points=5,
+                meas_left_urad_s=0,
+                meas_right_urad_s=0,
+            ))
+            state = res.state
+            if state.mode == Mode.AWAITING_RESET:
+                break
+        self.assertEqual(state.mode, Mode.AWAITING_RESET)
+
+        now += DT
+        res = step(state, self.params, GateInputs(
+            sim_time_us=now,
+            proposal=Proposal(seq=1, sim_stamp_us=now, left_urad_s=W, right_urad_s=W),
+            ranges_m=[5.0] * N,
+            lidar_stamp_us=now,
+            raw_valid_points=5,
+            meas_left_urad_s=0,
+            meas_right_urad_s=0,
+            reset_source=RESET_SOURCE_OPERATOR,
+        ))
+        self.assertEqual(res.reason, Reason.RESET_ACCEPTED)
+        self.assertEqual(res.state.mode, Mode.RUN)
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
+
+    def test_missing_wheel_report_after_reset_armed_rejects_reset(self):
+        """A missing wheel report after the dwell is not a confirmed stop."""
+        state, now = self._reach_awaiting_reset()
+        now += DT
+        res = step(state, self.params, GateInputs(
+            sim_time_us=now,
+            proposal=Proposal(seq=1, sim_stamp_us=now, left_urad_s=W, right_urad_s=W),
+            ranges_m=[5.0] * N,
+            lidar_stamp_us=now,
+            raw_valid_points=5,
+            meas_left_urad_s=None,
+            meas_right_urad_s=None,
+            reset_source=RESET_SOURCE_OPERATOR,
+        ))
+        self.assertEqual(res.state.mode, Mode.TRIPPED)
+        self.assertIsNone(res.state.clear_since_us)
+        self.assertEqual(res.reason, Reason.LATCHED_DWELL)
+        self.assertIn(Event.RESET_REJECTED_NOT_READY, res.events)
+        self.assertNotEqual(res.reason, Reason.RESET_ACCEPTED)
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
 
 
 # ----------------------------------------------------------------------------
