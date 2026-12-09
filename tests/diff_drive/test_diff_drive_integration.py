@@ -264,6 +264,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
     cm_proc: Optional[subprocess.Popen] = None
     cm_log_path: str = ""
     tmp_dir: str = ""
+    log_fp = None
 
     # ------------------------------------------------------------------ setup
     @classmethod
@@ -275,6 +276,11 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
 
     @classmethod
     def _tail(cls, path: str, n: int = 60) -> str:
+        if cls.log_fp is not None and not cls.log_fp.closed:
+            try:
+                cls.log_fp.flush()
+            except Exception:
+                pass
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 return "".join(fh.readlines()[-n:])
@@ -319,18 +325,23 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         for attempt in range(1, 4):
             if cls.cm_proc is None or cls.cm_proc.poll() is not None:
                 raise AssertionError(
-                    "ros2_control_node exited before spawning "
-                    f"{name}.\n--- controller_manager log ---\n{cls._tail(cls.cm_log_path)}"
+                    f"ros2_control_node exited before spawning {name}.\n"
+                    f"--- controller_manager log ---\n{cls._tail(cls.cm_log_path)}"
                 )
-            res = cls._run_cli(
-                ["ros2", "run", "controller_manager", "spawner", name], timeout=40.0
-            )
-            last_out = res.stdout or ""
-            if res.returncode == 0:
-                return
+            try:
+                res = cls._run_cli(
+                    ["ros2", "run", "controller_manager", "spawner", name, "--controller-manager-timeout", "10"],
+                    timeout=15.0,
+                )
+                last_out = res.stdout or ""
+                if res.returncode == 0:
+                    return
+            except subprocess.TimeoutExpired as exc:
+                last_out = f"Timed out after 15s waiting for {name}: {exc}"
             time.sleep(1.0)
         raise AssertionError(
-            f"spawner failed for {name} after 3 attempts.\n--- spawner output ---\n{last_out}\n"
+            f"spawner failed for {name} after 3 attempts.\n"
+            f"--- spawner output ---\n{last_out}\n"
             f"--- controller_manager log ---\n{cls._tail(cls.cm_log_path)}"
         )
 
@@ -357,8 +368,8 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         with open(desc_path, "w", encoding="utf-8") as fh:
             fh.write(build_robot_description_params(urdf_text))
 
-        log_fp = open(cls.cm_log_path, "w", encoding="utf-8")
-        cls.addClassCleanup(log_fp.close)
+        cls.log_fp = open(cls.cm_log_path, "w", encoding="utf-8")
+        cls.addClassCleanup(cls.log_fp.close)
         cls.addClassCleanup(cls._stop_controller_manager)
 
         cls.cm_proc = subprocess.Popen(
@@ -368,7 +379,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
                 "--params-file", CONTROLLER_YAML_PATH,
                 "--params-file", desc_path,
             ],
-            stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=True,
+            stdout=cls.log_fp, stderr=subprocess.STDOUT, start_new_session=True,
         )
         time.sleep(2.0)
         cls._spawn_controller("joint_state_broadcaster")
