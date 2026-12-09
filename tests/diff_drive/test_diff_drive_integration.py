@@ -76,13 +76,9 @@ STATE_STALE_S = 0.5
 
 
 def build_robot_description_params(urdf_text: str) -> str:
-    """Params file that puts robot_description under the controller_manager node.
-
-    The URDF is embedded as a JSON string, which is a valid YAML double-quoted
-    scalar, so no indentation or CLI parsing issues can occur.
-    """
+    """Params file that provides robot_description via wildcard to robot_state_publisher."""
     return (
-        "controller_manager:\n"
+        "/**:\n"
         "  ros__parameters:\n"
         "    robot_description: " + json.dumps(urdf_text) + "\n"
     )
@@ -95,10 +91,10 @@ def _print_evidence(msg: str) -> None:
 class TestTestbedAssets(unittest.TestCase):
     """Host-side checks (no ROS needed) that guard the generated params file and URDF."""
 
-    def test_robot_description_lands_under_controller_manager(self) -> None:
+    def test_robot_description_format(self) -> None:
         urdf = '<?xml version="1.0"?>\n<robot name="t">\n  <link name="base_link"/>\n</robot>\n'
         lines = build_robot_description_params(urdf).splitlines()
-        self.assertEqual(lines[0], "controller_manager:")
+        self.assertEqual(lines[0], "/**:")
         self.assertEqual(lines[1], "  ros__parameters:")
         prefix = "    robot_description: "
         self.assertTrue(lines[2].startswith(prefix))
@@ -262,6 +258,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
     """Gate + real diff_drive_controller on mock hardware (fake-hardware evidence only)."""
 
     cm_proc: Optional[subprocess.Popen] = None
+    rsp_proc: Optional[subprocess.Popen] = None
     cm_log_path: str = ""
     tmp_dir: str = ""
     log_fp = None
@@ -295,24 +292,21 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         )
 
     @classmethod
-    def _stop_controller_manager(cls) -> None:
-        proc = cls.cm_proc
-        cls.cm_proc = None
-        if proc is None:
-            return
-        try:
-            pgid = os.getpgid(proc.pid)
-        except Exception:
-            return
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-            proc.wait(timeout=5.0)
-        except Exception:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-                proc.wait(timeout=3.0)
-            except Exception:
-                pass
+    def _stop_processes(cls) -> None:
+        for proc_name in ("cm_proc", "rsp_proc"):
+            proc = getattr(cls, proc_name, None)
+            setattr(cls, proc_name, None)
+            if proc is not None:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
 
     @classmethod
     def _remove_tmp_dir(cls) -> None:
@@ -353,7 +347,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
             cls._unavailable("ros2 CLI not found on PATH")
         if not (os.path.exists(URDF_PATH) and os.path.exists(CONTROLLER_YAML_PATH)):
             cls._unavailable("tests/diff_drive URDF or controller YAML missing")
-        for pkg in ("controller_manager", "diff_drive_controller", "joint_state_broadcaster"):
+        for pkg in ("controller_manager", "diff_drive_controller", "joint_state_broadcaster", "robot_state_publisher"):
             res = cls._run_cli(["ros2", "pkg", "prefix", pkg], timeout=30.0)
             if res.returncode != 0:
                 cls._unavailable(f"ROS package not installed: {pkg}")
@@ -370,18 +364,29 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
 
         cls.log_fp = open(cls.cm_log_path, "w", encoding="utf-8")
         cls.addClassCleanup(cls.log_fp.close)
-        cls.addClassCleanup(cls._stop_controller_manager)
+        cls.addClassCleanup(cls._stop_processes)
 
+        # 1. Start robot_state_publisher to publish URDF on /robot_description topic (Required by Jazzy)
+        cls.rsp_proc = subprocess.Popen(
+            [
+                "ros2", "run", "robot_state_publisher", "robot_state_publisher",
+                "--ros-args",
+                "--params-file", desc_path,
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+
+        # 2. Start controller_manager
         cls.cm_proc = subprocess.Popen(
             [
                 "ros2", "run", "controller_manager", "ros2_control_node",
                 "--ros-args",
                 "--params-file", CONTROLLER_YAML_PATH,
-                "--params-file", desc_path,
             ],
             stdout=cls.log_fp, stderr=subprocess.STDOUT, start_new_session=True,
         )
         time.sleep(2.0)
+
         cls._spawn_controller("joint_state_broadcaster")
         cls._spawn_controller("diff_drive_controller")
 
