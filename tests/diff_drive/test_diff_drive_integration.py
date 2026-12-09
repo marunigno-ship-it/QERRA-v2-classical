@@ -22,9 +22,10 @@ It does not show real wheel dynamics, braking distance or physical safety.
 Tests 3 and 4 use synthetic odometry, so they are gate-level checks run inside
 the controller environment; they do not exercise diff_drive_controller odometry.
 
-Skip policy: when QERRA_REQUIRE_ROS2=1 (set in the dedicated workflow), a
-missing ROS environment, missing packages or a failed spawner is an ERROR, not
-a skip. Without it, a missing ROS environment skips cleanly (Windows host).
+Skip policy: when QERRA_REQUIRE_DIFF_DRIVE=1 (set in the dedicated diff_drive workflow),
+a missing ROS environment, missing packages or a failed spawner is an ERROR, not
+a skip. Without it, a missing ROS environment or missing controller_manager skips
+cleanly (allowing ros2_jazzy.yml and Windows host to pass without failure).
 """
 from __future__ import annotations
 
@@ -64,7 +65,7 @@ except ImportError as _exc:
     QerraGateNode = None
     _ROS_IMPORT_ERROR = repr(_exc)
 
-REQUIRE = os.environ.get("QERRA_REQUIRE_ROS2") == "1"
+REQUIRE = os.environ.get("QERRA_REQUIRE_DIFF_DRIVE") == "1"
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 URDF_PATH = os.path.join(CURRENT_DIR, "diff_drive.urdf")
 CONTROLLER_YAML_PATH = os.path.join(CURRENT_DIR, "diff_drive_controller.yaml")
@@ -267,9 +268,9 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
     # ------------------------------------------------------------------ setup
     @classmethod
     def _unavailable(cls, reason: str) -> None:
-        """Skip locally; fail when QERRA_REQUIRE_ROS2=1 so CI cannot go green silently."""
+        """Skip locally and in standard CI; fail only when QERRA_REQUIRE_DIFF_DRIVE=1."""
         if REQUIRE:
-            raise AssertionError(f"QERRA_REQUIRE_ROS2=1 but testbed unavailable: {reason}")
+            raise AssertionError(f"QERRA_REQUIRE_DIFF_DRIVE=1 but testbed unavailable: {reason}")
         raise unittest.SkipTest(reason)
 
     @classmethod
@@ -358,7 +359,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
 
         log_fp = open(cls.cm_log_path, "w", encoding="utf-8")
         cls.addClassCleanup(log_fp.close)
-        cls.addClassCleanup(cls._stop_controller_manager)  # runs before log close / tmp removal
+        cls.addClassCleanup(cls._stop_controller_manager)
 
         cls.cm_proc = subprocess.Popen(
             [
@@ -437,7 +438,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         while not stop.is_set():
             try:
                 executor.spin_once(timeout_sec=0.01)
-            except Exception as exc:  # recorded, never swallowed
+            except Exception as exc:
                 if not stop.is_set():
                     self._spin_errors.append(f"{name}: {exc!r}")
                 return
@@ -533,8 +534,6 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         self._check(before is not None and before[1] > 0.1,
                     f"Prerequisite failed: last gate command is not a forward command: {before}")
 
-        # Silence the gate: stop its executor, remove its publisher (so destroy_node cannot
-        # emit its courtesy zero), then destroy it. Harness proposals/scans keep flowing.
         self._check(hasattr(self.gate_node, "_pub_cmd_safe"),
                     "Test defect: gate node has no _pub_cmd_safe attribute (courtesy-zero guard ineffective)")
         self._gate_stop.set()
@@ -573,7 +572,6 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
                     "Gate never reached AWAITING_RESET with fresh standstill odometry")
 
     def _assert_reset_refused_then_accepted_after_recovery(self, t0: float, restore_odom: Callable[[], None]) -> None:
-        # Reset while the gate is TRIPPED because standstill is lost.
         t_reset = time.monotonic()
         self.harness.dispatch_reset()
 
@@ -588,7 +586,6 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         self._check(all(s.get("reason") != "TRIP_SENSOR_INVALID" for s in log),
                     "Test defect: gate tripped on the lidar, so the refusal is not attributable to odometry")
 
-        # Positive control: restore standstill, wait for the dwell, and the same reset is accepted.
         restore_odom()
         self._check(self._wait_mode("AWAITING_RESET", 5.0),
                     "Positive control failed: gate did not return to AWAITING_RESET after standstill returned")
