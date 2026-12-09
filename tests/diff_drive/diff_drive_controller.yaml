@@ -1,0 +1,24 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 50  # Hz
+
+    diff_drive_controller:
+      type: diff_drive_controller/DiffDriveController
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+diff_drive_controller:
+  ros__parameters:
+    left_wheel_names: ["wheel_left_joint"]
+    right_wheel_names: ["wheel_right_joint"]
+
+    wheel_separation: 0.4044
+    wheel_radius: 0.098
+
+    cmd_vel_timeout: 0.2  # 200 ms timeout for the Checker Death watchdog test
+
+    publish_rate: 50.0
+    odom_frame_id: "odom"
+    base_frame_id: "base_link"
+    enable_odom_tf: false
