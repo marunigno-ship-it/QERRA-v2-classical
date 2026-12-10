@@ -2,6 +2,15 @@
 Changelog for package qerra_core
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.6.0 (2026-12-10)
+------------------
+* Gate Core v0.6 proportional clamp and post-dwell standstill recheck: added proportional wheel scaling above w_max (emitting Event.CLAMPED) and AWAITING_RESET -> TRIPPED demotion when wheel motion resumes or wheel telemetry is lost while standstill_required is true.
+* ROS 2 node v0.4.0 TwistStamped bridge and flight-log rotation: added cmd_vel_in_type / cmd_vel_out_type (twist and twist_stamped) support and launch arguments, twist float overflow guards, and automatic non-empty flight log rotation via resolve_unique_log_path().
+* Bounded HSR topic queue and logging hygiene: bounded the in-memory /hsr/telemetry queue to fail closed on overflow and replaced module-level logging.basicConfig with NullHandler in hsr/qerra_hsr.py.
+* Replay diagnostics and ROS 2 Jazzy packaging fixes: added gate engine version mismatch diagnostics in verify_log.py, removed invalid ament_python buildtool_depend from package.xml, aligned setup.py metadata, configured setup.cfg pytest discovery, and added tests/test_version_consistency.py.
+* ROS 2 Jazzy diff_drive_controller and strict rosdep CI verification: added live diff_drive_controller integration tests with robot_state_publisher and cmd_vel_timeout watchdog checks, live TwistStamped tests, and colcon test buildfarm parity.
+* Contributors: Marussa Metocharaki
+
 2.5.0 (2026-11-28)
 ------------------
 * Measured-velocity dynamic stopping envelope: hardened calculation to d_stop = ceil(v_ref^2 / (2 * a)) + ceil(v_ref * t_react / 1e6) + margin with v_ref = max(v_cmd, v_meas) via chassis_forward_mmps(), preventing envelope collapse during uncommanded coasting.
