@@ -9,7 +9,7 @@ package_name = "qerra_core"
 
 setup(
     name=package_name,
-    version="2.5.0",
+    version="2.6.0",
     py_modules=[
         "verify_log",
     ],
