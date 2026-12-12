@@ -9,10 +9,12 @@ properties. This is FAKE-HARDWARE evidence: it shows message compatibility,
 command routing, controller lifecycle and the controller's own cmd_vel_timeout.
 It does not show real wheel dynamics, braking distance or physical safety.
 
-1. Command routing: the gate's TwistStamped output drives the wheel joints.
+1. Command routing: the gate's TwistStamped output drives the wheel joints and
+   controller odometry (/diff_drive_controller/odom) reaches ~0.20 m/s.
 2. Gate silence: after the gate stops publishing (no courtesy zero), the
-   controller's cmd_vel_timeout brings the wheels to zero while the harness
-   keeps feeding fresh proposals and scans (so a live gate would keep moving).
+   controller's cmd_vel_timeout brings the wheels and controller odometry to
+   zero while the harness keeps feeding fresh proposals and scans (so a live
+   gate would keep moving).
 3. Moving-base reset rejection (standstill_required=True): motion while the
    gate waits in AWAITING_RESET returns it to TRIPPED; a reset is refused with
    RESET_REJECTED_NOT_READY and the gate never enters RUN. Positive control:
@@ -518,7 +520,7 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
 
     # ------------------------------------------------------------------ tests
     def test_01_gate_commands_drive_real_controller(self) -> None:
-        """Gate TwistStamped output reaches diff_drive_controller and drives both wheels."""
+        """Gate TwistStamped output reaches diff_drive_controller and drives both wheels and odom."""
         self._start_stack(standstill_required=False, synthetic_odom=False)
         self.harness.set_traffic(True, linear_x=0.20, angular_z=0.0)
         self._drive_to_run()
@@ -533,14 +535,22 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         cmd = self.harness.last_gate_cmd()
         self._check(cmd is not None and cmd[1] > 0.1,
                     f"Gate output observed on the controller topic is not a forward command: {cmd}")
+
+        def odom_moving() -> bool:
+            vx, age = self.harness.controller_odom()
+            return vx is not None and age is not None and age < 0.5 and vx >= 0.18
+
+        self._check(self._wait_until(odom_moving, 2.0),
+                    "Controller /diff_drive_controller/odom linear.x never reached >= 0.18 m/s "
+                    "(check position_feedback: false in diff_drive_controller.yaml)")
         odom_vx, odom_age = self.harness.controller_odom()
-        self._check(odom_age is not None and odom_age < 0.5,
-                    "No fresh /diff_drive_controller/odom from the controller")
+        self._check(odom_vx is not None and math.isclose(odom_vx, 0.20, abs_tol=0.03),
+                    f"Expected controller odom linear.x near 0.20 m/s, got {odom_vx}")
         _print_evidence(f"test_01 wheels L={left:.3f} R={right:.3f} rad/s, gate cmd linear.x={cmd[1]:.3f} m/s, "
-                        f"controller odom linear.x={odom_vx} m/s (reported, not asserted)")
+                        f"controller odom linear.x={odom_vx:.3f} m/s (verified)")
 
     def test_02_gate_silence_triggers_controller_timeout(self) -> None:
-        """No gate output at all (no courtesy zero) -> controller cmd_vel_timeout zeroes the wheels."""
+        """No gate output at all (no courtesy zero) -> controller cmd_vel_timeout zeroes wheels & odom."""
         self._start_stack(standstill_required=False, synthetic_odom=False)
         self.harness.set_traffic(True, linear_x=0.20, angular_z=0.0)
         self._drive_to_run()
@@ -578,8 +588,17 @@ class TestDiffDriveControllerIntegration(unittest.TestCase):
         self._check(left is not None, "Joint states went stale: zero reading is not trustworthy")
         self._check(self.harness.gate_cmd_count() == count_after_destroy,
                     "Gate output kept arriving after silence: this is not a silent-gate test")
+
+        def odom_zero() -> bool:
+            vx, age = self.harness.controller_odom()
+            return vx is not None and age is not None and age < 0.5 and abs(vx) <= 0.01
+
+        self._check(self._wait_until(odom_zero, 1.5),
+                    f"Controller /diff_drive_controller/odom did not return to 0 after timeout: {self.harness.controller_odom()}")
+        odom_vx_after, _ = self.harness.controller_odom()
         _print_evidence(f"test_02 wheels reached 0 within {elapsed:.2f} s of gate silence "
-                        f"(cmd_vel_timeout={CMD_VEL_TIMEOUT_S} s); last gate cmd before silence linear.x={before[1]:.3f}")
+                        f"(cmd_vel_timeout={CMD_VEL_TIMEOUT_S} s); controller odom after stop={odom_vx_after:.3f} m/s; "
+                        f"last gate cmd before silence linear.x={before[1]:.3f}")
 
     def _reach_awaiting_reset_with_standstill(self) -> None:
         self.harness.set_traffic(True, linear_x=0.20, angular_z=0.0)
