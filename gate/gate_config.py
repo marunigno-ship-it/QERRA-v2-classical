@@ -15,6 +15,11 @@ from gate.gate_core import GateParams
 # growing the stopping envelope from 339 mm to 346 mm.
 DEFAULT_LIVE_T_REACT_US = 32_000
 
+# Mode.RUN overrun freeze limit (180 ms = 180,000 µs at 32 ms ticks).
+# Below the 200 ms diff_drive_controller cmd_vel_timeout so a prolonged pause
+# latches TRIP_TICK_OVERRUN on wake-up instead of silently resuming motion.
+DEFAULT_MAX_RUN_TICK_GAP_US = 180_000
+
 
 def get_live_gate_params(
     lidar_n_expected: int,
@@ -37,6 +42,7 @@ def get_live_gate_params(
         t_stale_us=3 * dt_us,
         t_dwell_us=1_000_000,
         max_tick_gap_us=2 * dt_us,
+        max_run_tick_gap_us=max(DEFAULT_MAX_RUN_TICK_GAP_US, 3 * dt_us),
         wheel_radius_mm=98,
         w_min_urad_s=0,
         w_max_urad_s=w_max_urad_s,
