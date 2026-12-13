@@ -56,6 +56,7 @@ class Reason:
     TRIP_HSR_STALE = "TRIP_HSR_STALE"              # HSR heartbeat age >= t_hsr_stale
     TRIP_LOG_FAILURE = "TRIP_LOG_FAILURE"
     TRIP_CLOCK_ANOMALY = "TRIP_CLOCK_ANOMALY"      # sim time did not strictly increase
+    TRIP_TICK_OVERRUN = "TRIP_TICK_OVERRUN"        # elapsed time between RUN ticks > max_run_tick_gap_us
     LATCHED_DWELL = "LATCHED_DWELL"                # tripped, waiting for T_dwell of continuous clear
     LATCHED_AWAIT_RESET = "LATCHED_AWAIT_RESET"    # dwell done, waiting for operator reset
     RESET_ACCEPTED = "RESET_ACCEPTED"
@@ -88,6 +89,7 @@ class GateParams:
     t_stale_us: int = 96_000            # lidar freshness limit (3 * dt)
     t_dwell_us: int = 1_000_000         # continuous-clear time before reset is possible (1.0 s)
     max_tick_gap_us: int = 64_000       # gap between ticks that still counts as continuous
+    max_run_tick_gap_us: int = 0        # >0 trips Mode.RUN if gap since previous tick exceeds limit (0 = disabled)
 
     wheel_radius_mm: int = 98           # TIAGo base wheel radius (98 mm)
     w_min_urad_s: int = 0               # no reverse (no rear sensor)
@@ -112,7 +114,10 @@ class GateParams:
             value = getattr(self, name)
             if not _is_int(value) or value <= 0:
                 raise ValueError(f"GateParams.{name} must be a positive int, got {value!r}")
-        for name in ("w_min_urad_s", "margin_mm", "min_raw_lidar_returns", "t_react_us", "w_standstill_tol_urad_s"):
+        for name in (
+            "w_min_urad_s", "margin_mm", "min_raw_lidar_returns",
+            "t_react_us", "w_standstill_tol_urad_s", "max_run_tick_gap_us",
+        ):
             value = getattr(self, name)
             if not _is_int(value) or value < 0:
                 raise ValueError(f"GateParams.{name} must be a non-negative int, got {value!r}")
@@ -126,6 +131,8 @@ class GateParams:
             raise ValueError("GateParams: t_stale_us must be >= 2*lidar_period_us + dt_us")
         if 3 * self.proposer_period_us > self.t_watch_us:
             raise ValueError("GateParams: proposer_period_us must be <= t_watch_us/3")
+        if self.max_run_tick_gap_us > 0 and self.max_run_tick_gap_us < 2 * self.dt_us:
+            raise ValueError("GateParams: max_run_tick_gap_us must be 0 or >= 2*dt_us")
 
 
 # ----------------------------------------------------------------------------
@@ -412,6 +419,13 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
     if inp.hsr_stamp_us is not None and _is_int(inp.hsr_stamp_us):
         hsr_age_us = now - inp.hsr_stamp_us
 
+    run_tick_overrun = (
+        state.mode == Mode.RUN
+        and params.max_run_tick_gap_us > 0
+        and state.last_tick_us is not None
+        and (now - state.last_tick_us) > params.max_run_tick_gap_us
+    )
+
     trip_reason = None
     if inp.log_write_failed:
         trip_reason = Reason.TRIP_LOG_FAILURE
@@ -435,6 +449,8 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
         trip_reason = Reason.TRIP_PROPOSER_DEAD
     elif proposer_stale:
         trip_reason = Reason.TRIP_PROPOSER_STALE
+    elif run_tick_overrun:
+        trip_reason = Reason.TRIP_TICK_OVERRUN
 
     # 6b. HSR clear-dwell tracking (C-7). Only a fresh, valid "CLEAR" counts; MONITOR does not.
     gap_ok = state.last_tick_us is not None and (now - state.last_tick_us) <= params.max_tick_gap_us
