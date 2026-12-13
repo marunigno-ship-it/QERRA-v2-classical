@@ -13,7 +13,7 @@ import math
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from gate.gate_config import get_live_gate_params
+from gate.gate_config import DEFAULT_MAX_RUN_TICK_GAP_US, get_live_gate_params
 from gate.gate_core import (
     GATE_CORE_VERSION,
     GateInputs,
@@ -57,6 +57,9 @@ DEFAULT_T_REACT_MS: float = 96.0
 # Physical 10 Hz hardware profile: lidar_period_ms = 100.0, lidar_stale_ms = 300.0, t_react_ms = 160.0
 DEFAULT_LIDAR_PERIOD_MS: float = 32.0
 DEFAULT_LIDAR_STALE_MS: float = 96.0
+
+# Mode.RUN overrun freeze limit parameter (-1.0 = auto: max(180 ms, 3 * dt); 0.0 = disabled)
+DEFAULT_MAX_RUN_TICK_GAP_MS: float = -1.0
 
 # Odometry freshness watchdog ceiling (100 ms)
 DEFAULT_ODOM_STALE_US: int = 100_000
@@ -444,6 +447,7 @@ def format_gate_state_json(
     t_react_us: int = 96_000,
     lidar_stale_us: int = 96_000,
     lidar_period_us: int = 32_000,
+    max_run_tick_gap_us: int = DEFAULT_MAX_RUN_TICK_GAP_US,
     flight_log_active: bool = False,
     flight_log_seq: Optional[int] = None,
     log_write_failed: bool = False,
@@ -508,6 +512,7 @@ def format_gate_state_json(
         "t_react_us": t_react_us,
         "lidar_stale_us": lidar_stale_us,
         "lidar_period_us": lidar_period_us,
+        "max_run_tick_gap_us": max_run_tick_gap_us,
         "flight_log_active": flight_log_active,
         "flight_log_seq": flight_log_seq,
         "hsr_status": result_record.get("hsr_status"),
@@ -571,6 +576,7 @@ if ROS2_AVAILABLE:
             self.declare_parameter("t_react_ms", DEFAULT_T_REACT_MS)
             self.declare_parameter("lidar_period_ms", DEFAULT_LIDAR_PERIOD_MS)
             self.declare_parameter("lidar_stale_ms", DEFAULT_LIDAR_STALE_MS)
+            self.declare_parameter("max_run_tick_gap_ms", DEFAULT_MAX_RUN_TICK_GAP_MS)
             self.declare_parameter("flight_log_path", "")
             self.declare_parameter("hsr_source", "udp")
             self.declare_parameter("hsr_topic", DEFAULT_HSR_TOPIC)
@@ -599,6 +605,7 @@ if ROS2_AVAILABLE:
             self._t_react_ms = float(self.get_parameter("t_react_ms").value)
             self._lidar_period_ms = float(self.get_parameter("lidar_period_ms").value)
             self._lidar_stale_ms = float(self.get_parameter("lidar_stale_ms").value)
+            self._max_run_tick_gap_ms = float(self.get_parameter("max_run_tick_gap_ms").value)
             self._flight_log_path = str(self.get_parameter("flight_log_path").value).strip()
             self._hsr_source = str(self.get_parameter("hsr_source").value).strip().lower()
             self._hsr_topic = str(self.get_parameter("hsr_topic").value).strip()
@@ -620,10 +627,28 @@ if ROS2_AVAILABLE:
                 raise ValueError(
                     f"Invalid configuration: lidar_stale_ms must be positive and finite, got {self._lidar_stale_ms!r}"
                 )
+            if not math.isfinite(self._max_run_tick_gap_ms) or (
+                self._max_run_tick_gap_ms < 0.0 and self._max_run_tick_gap_ms != -1.0
+            ):
+                raise ValueError(
+                    "Invalid configuration: max_run_tick_gap_ms must be -1.0 (auto), 0.0 (disabled), "
+                    f"or a positive finite number, got {self._max_run_tick_gap_ms!r}"
+                )
 
             self._t_react_us = int(round(self._t_react_ms * 1_000))
             self._lidar_period_us = int(round(self._lidar_period_ms * 1_000))
             self._lidar_stale_us = int(round(self._lidar_stale_ms * 1_000))
+            if self._max_run_tick_gap_ms == -1.0:
+                self._max_run_tick_gap_us = max(DEFAULT_MAX_RUN_TICK_GAP_US, 3 * dt_us)
+            else:
+                self._max_run_tick_gap_us = int(round(self._max_run_tick_gap_ms * 1_000))
+
+            if self._max_run_tick_gap_us > 0 and self._max_run_tick_gap_us < 2 * dt_us:
+                min_run_gap_ms = (2 * dt_us) / 1000.0
+                raise ValueError(
+                    f"Invalid configuration: max_run_tick_gap_ms ({self._max_run_tick_gap_ms} ms) must be "
+                    f"0.0 (disabled) or >= 2 * dt ({min_run_gap_ms:.1f} ms)."
+                )
 
             # GateParams safety invariant: t_stale_us >= 2 * lidar_period_us + dt_us
             if self._lidar_stale_us < 2 * self._lidar_period_us + dt_us:
@@ -657,6 +682,7 @@ if ROS2_AVAILABLE:
                 lidar_period_us=self._lidar_period_us,
                 t_stale_us=self._lidar_stale_us,
                 standstill_required=self._standstill_required,
+                max_run_tick_gap_us=self._max_run_tick_gap_us,
             )
             self._lidar_pipeline = create_lidar_pipeline(
                 n_samples=self._lidar_n_expected,
@@ -752,6 +778,7 @@ if ROS2_AVAILABLE:
                 f"QERRA Supervisory Gate Node v{NODE_VERSION} initialized. "
                 f"Cmd in/out: {self._cmd_vel_in_type} -> {self._cmd_vel_out_type} | "
                 f"Tick: {timer_period_s * 1000:.1f} ms | "
+                f"Run tick gap: {self._max_run_tick_gap_us / 1000.0:.1f} ms ({self._max_run_tick_gap_us} us) | "
                 f"Lidar: {self._lidar_n_expected} beams, T={self._lidar_period_ms:.1f} ms, Stale={self._lidar_stale_ms:.1f} ms | "
                 f"t_react: {self._t_react_ms:.1f} ms ({self._t_react_us} us) | "
                 f"Standstill required: {self._standstill_required} | "
@@ -884,6 +911,7 @@ if ROS2_AVAILABLE:
                     t_react_us=self._t_react_us,
                     lidar_stale_us=self._lidar_stale_us,
                     lidar_period_us=self._lidar_period_us,
+                    max_run_tick_gap_us=self._max_run_tick_gap_us,
                     flight_log_active=(self._flight_logger is not None),
                     flight_log_seq=(self._flight_logger.seq if self._flight_logger else None),
                     log_write_failed=self._log_write_failed,
@@ -996,6 +1024,7 @@ if ROS2_AVAILABLE:
                     t_react_us=self._t_react_us,
                     lidar_stale_us=self._lidar_stale_us,
                     lidar_period_us=self._lidar_period_us,
+                    max_run_tick_gap_us=self._max_run_tick_gap_us,
                     flight_log_active=(self._flight_logger is not None),
                     flight_log_seq=(self._flight_logger.seq if self._flight_logger else None),
                     log_write_failed=self._log_write_failed,
