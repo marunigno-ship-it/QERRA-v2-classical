@@ -107,6 +107,11 @@ def generate_launch_description() -> LaunchDescription:
         default_value="96.0",
         description="Maximum accepted LiDAR scan age before fail-closed trip (>= 2*period + dt)",
     )
+    max_run_tick_gap_ms_arg = DeclareLaunchArgument(
+        "max_run_tick_gap_ms",
+        default_value="-1.0",
+        description="Mode.RUN tick-gap overrun limit in ms (-1.0 = auto max(180 ms, 3*dt), 0.0 = disabled)",
+    )
     hsr_source_arg = DeclareLaunchArgument(
         "hsr_source",
         default_value="udp",
@@ -160,6 +165,7 @@ def generate_launch_description() -> LaunchDescription:
                 "t_react_ms": ParameterValue(LaunchConfiguration("t_react_ms"), value_type=float),
                 "lidar_period_ms": ParameterValue(LaunchConfiguration("lidar_period_ms"), value_type=float),
                 "lidar_stale_ms": ParameterValue(LaunchConfiguration("lidar_stale_ms"), value_type=float),
+                "max_run_tick_gap_ms": ParameterValue(LaunchConfiguration("max_run_tick_gap_ms"), value_type=float),
                 "hsr_source": ParameterValue(LaunchConfiguration("hsr_source"), value_type=str),
                 "hsr_topic": ParameterValue(LaunchConfiguration("hsr_topic"), value_type=str),
                 "hsr_port": ParameterValue(LaunchConfiguration("hsr_port"), value_type=int),
@@ -200,6 +206,7 @@ def generate_launch_description() -> LaunchDescription:
             t_react_ms_arg,
             lidar_period_ms_arg,
             lidar_stale_ms_arg,
+            max_run_tick_gap_ms_arg,
             hsr_source_arg,
             hsr_port_arg,
             hsr_required_arg,
