@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gate.gate_config import get_live_gate_params
+from gate.gate_config import DEFAULT_MAX_RUN_TICK_GAP_US, get_live_gate_params
 from gate.gate_core import (
     GATE_CORE_VERSION,
     GateInputs,
@@ -36,6 +36,7 @@ from ros2.qerra_gate_node import (
     DEFAULT_CMD_TYPE,
     DEFAULT_CMD_VEL_IN_TYPE,
     DEFAULT_CMD_VEL_OUT_TYPE,
+    DEFAULT_MAX_RUN_TICK_GAP_MS,
     DEFAULT_TRACK_WIDTH_M,
     DEFAULT_WHEEL_RADIUS_M,
     DEFAULT_ROBOT_HALF_WIDTH_M,
@@ -70,6 +71,7 @@ class TestGateRos2Translators(unittest.TestCase):
         self.assertEqual(DEFAULT_CMD_VEL_IN_TYPE, "twist")
         self.assertEqual(DEFAULT_CMD_VEL_OUT_TYPE, "twist")
         self.assertEqual(DEFAULT_CMD_TYPE, "twist")
+        self.assertEqual(DEFAULT_MAX_RUN_TICK_GAP_MS, -1.0)
         if not ROS2_AVAILABLE:
             with self.assertRaises(RuntimeError):
                 require_ros2()
@@ -203,11 +205,10 @@ class TestGateRos2Translators(unittest.TestCase):
         logger = MockLogger()
         sock = MockSocket()
 
-        # Simulate destroy_node() pattern
         try:
             mock_pub.publish(None)
         except Exception:
-            pass  # Suppress courtesy zero publication error
+            pass
 
         try:
             logger.close()
@@ -491,6 +492,23 @@ class TestGateRos2Translators(unittest.TestCase):
         self.assertEqual(DEFAULT_LIDAR_PERIOD_MS, 32.0)
         self.assertEqual(DEFAULT_LIDAR_STALE_MS, 96.0)
 
+    def test_max_run_tick_gap_configuration_and_telemetry(self) -> None:
+        """Verifies default auto scaling and telemetry serialization for max_run_tick_gap_us."""
+        params_sim = get_live_gate_params(lidar_n_expected=5, dt_us=32_000)
+        self.assertEqual(params_sim.max_run_tick_gap_us, DEFAULT_MAX_RUN_TICK_GAP_US)
+        self.assertEqual(params_sim.max_run_tick_gap_us, 180_000)
+
+        params_10hz = get_live_gate_params(lidar_n_expected=5, dt_us=100_000)
+        self.assertEqual(params_10hz.max_run_tick_gap_us, 300_000)
+
+        res = step(initial_state(), params_sim, GateInputs(sim_time_us=100_000))
+        data = json.loads(format_gate_state_json(
+            res.state,
+            res.record,
+            max_run_tick_gap_us=params_sim.max_run_tick_gap_us,
+        ))
+        self.assertEqual(data["max_run_tick_gap_us"], 180_000)
+
     def test_10hz_dt_us_scales_max_tick_gap_and_allows_dwell_recovery(self) -> None:
         """Regression test for 10 Hz dwell scaling."""
         dt_10hz = 100_000
@@ -504,6 +522,7 @@ class TestGateRos2Translators(unittest.TestCase):
         )
         self.assertEqual(params.dt_us, 100_000)
         self.assertEqual(params.max_tick_gap_us, 200_000)
+        self.assertEqual(params.max_run_tick_gap_us, 300_000)
 
         state = initial_state()
         ranges = [2.0] * 5
@@ -554,7 +573,7 @@ class TestGateRos2Translators(unittest.TestCase):
             logger = GateLogger(
                 filepath=log_path,
                 run_id="test_run_p7",
-                gate_version="0.4",
+                gate_version=GATE_CORE_VERSION,
                 manifest=manifest,
             )
 
@@ -613,12 +632,10 @@ class TestGateRos2Translators(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             base_path = os.path.join(tmpdir, "node_audit.jsonl")
 
-            # Disabled paths return None without creating files
             lg_none, _, rot_none = open_node_flight_logger("none", run_id="r0", params=params)
             self.assertIsNone(lg_none)
             self.assertFalse(rot_none)
 
-            # First run: writes 3 ticks to base_path
             logger1, path1, rot1 = open_node_flight_logger(base_path, run_id="run1", params=params)
             self.assertFalse(rot1)
             self.assertEqual(path1, base_path)
@@ -630,7 +647,6 @@ class TestGateRos2Translators(unittest.TestCase):
                 logger1.append(res.record, wall_ns=sim_t * 1_000)
             logger1.close()
 
-            # Second run (node restart with identical base_path): must rotate to .1.jsonl
             logger2, path2, rot2 = open_node_flight_logger(base_path, run_id="run2", params=params)
             self.assertTrue(rot2)
             self.assertEqual(path2, os.path.join(tmpdir, "node_audit.1.jsonl"))
@@ -642,7 +658,6 @@ class TestGateRos2Translators(unittest.TestCase):
                 logger2.append(res.record, wall_ns=sim_t * 1_000)
             logger2.close()
 
-            # Both logs must pass cryptographic audit and bit-for-bit replay
             audit1 = verify_log_file(path1)
             self.assertTrue(audit1.is_valid, audit1.error_message)
             self.assertEqual(audit1.total_records, 3)
@@ -686,7 +701,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
         dt_us = 32_000
         sim_t = 100_000
 
-        # Push initial valid CLEAR payload conforming to v0.4.0 3-vector contract
         payload_clear = json.dumps({
             "obs_id": 1,
             "t_obs_us": sim_t,
@@ -703,7 +717,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
         self.assertEqual(stamp, sim_t)
         self.assertEqual(rx.packets_drained_total, 1)
 
-        # 1. Drive gate core through dwell
         state = initial_state()
         for seq in range(1, 36):
             sim_t += dt_us
@@ -730,7 +743,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
 
         self.assertEqual(state.mode, Mode.AWAITING_RESET)
 
-        # 2. Operator reset accepted -> RUN
         sim_t += dt_us
         rx.push(json.dumps({
             "obs_id": 38,
@@ -754,7 +766,6 @@ class TestHsrReceiverAndReflexIntegration(unittest.TestCase):
         state = res_reset.state
         self.assertEqual(state.mode, Mode.RUN)
 
-        # 3. Push acute distress payload -> Gate trips TRIP_HSR_CRITICAL
         sim_t += dt_us
         payload_distress = json.dumps({
             "obs_id": 39,
