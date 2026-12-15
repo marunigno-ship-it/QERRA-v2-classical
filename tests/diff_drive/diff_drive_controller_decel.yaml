@@ -1,0 +1,33 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 50  # Hz
+
+    diff_drive_controller:
+      type: diff_drive_controller/DiffDriveController
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+diff_drive_controller:
+  ros__parameters:
+    left_wheel_names: ["wheel_left_joint"]
+    right_wheel_names: ["wheel_right_joint"]
+
+    wheel_separation: 0.4044
+    wheel_radius: 0.098
+    position_feedback: false
+
+    cmd_vel_timeout: 0.2
+
+    publish_rate: 50.0
+    odom_frame_id: "odom"
+    base_frame_id: "base_link"
+    enable_odom_tf: false
+
+    publish_limited_velocity: true      # records the ramped command
+    velocity_rolling_window_size: 1     # default 10 smooths and delays odom
+
+    linear:
+      x:
+        max_acceleration: 1.0
+        max_deceleration: -0.5          # sweep: -0.25 -0.15 -0.10 -0.08 -0.05
