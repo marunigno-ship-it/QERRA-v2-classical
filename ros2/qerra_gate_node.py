@@ -796,14 +796,24 @@ if ROS2_AVAILABLE:
             """
             return self.get_clock().now().nanoseconds // 1_000
 
-        def _publish_cmd_safe(self, linear_x: float, angular_z: float) -> None:
+        def _publish_cmd_safe(
+            self,
+            linear_x: float,
+            angular_z: float,
+            *,
+            stamp_us: Optional[int] = None,
+        ) -> None:
             """Publishes safe velocities formatted as Twist or TwistStamped."""
             if not rclpy.ok() or self._pub_cmd_safe is None:
                 return
             try:
                 if self._cmd_vel_out_type == "twist_stamped":
                     msg = TwistStamped()
-                    msg.header.stamp = self.get_clock().now().to_msg()
+                    if stamp_us is not None:
+                        msg.header.stamp.sec = int(stamp_us // 1_000_000)
+                        msg.header.stamp.nanosec = int((stamp_us % 1_000_000) * 1_000)
+                    else:
+                        msg.header.stamp = self.get_clock().now().to_msg()
                     msg.header.frame_id = ""
                     msg.twist.linear.x = float(linear_x)
                     msg.twist.angular.z = float(angular_z)
@@ -1014,7 +1024,21 @@ if ROS2_AVAILABLE:
                 if not rclpy.ok():
                     return
 
-                self._publish_cmd_safe(safe_linear_x, safe_angular_z)
+                # Skip stale nonzero publish if stalled mid-tick between now_us and publish;
+                # also stamp TwistStamped with decision time now_us so controllers enforce cmd_vel_timeout.
+                gap_limit_us = (
+                    self._max_run_tick_gap_us if self._max_run_tick_gap_us > 0 else self._params.t_watch_us
+                )
+                publish_elapsed_us = self._get_ros_time_us() - now_us
+                if (safe_linear_x != 0.0 or safe_angular_z != 0.0) and (
+                    publish_elapsed_us < 0 or publish_elapsed_us > gap_limit_us
+                ):
+                    self.get_logger().warn(
+                        f"Skipped stale nonzero publish after mid-tick stall "
+                        f"({publish_elapsed_us} us > {gap_limit_us} us)."
+                    )
+                else:
+                    self._publish_cmd_safe(safe_linear_x, safe_angular_z, stamp_us=now_us)
 
                 # Publish diagnostic state telemetry
                 state_msg = String()
