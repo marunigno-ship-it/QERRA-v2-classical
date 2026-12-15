@@ -3,6 +3,18 @@
 SEMEV-12 vectors are maintained as a stable core across versions. This log
 records additions, changes, fixes and retired integration paths.
 
+## [Unreleased] — Demo 11 Headless Falsification Suite (mock hardware, residual recorded)
+
+### Added
+- **Demo 11 falsification suite (`tests/demo11/`, `tests/diff_drive/`):** Headless ROS 2 Jazzy suite that runs the gate node against a mock differential-drive robot. Scenarios: S1 SIGKILL process death, S2 SIGSTOP/SIGCONT freeze, S3 simulated wall closing at configured speeds and decelerations. Independent recompute of every verdict from the saved trace and audit log. Flight logs verified on every trial.
+
+### Recorded results (full_03, commit `27734a9`, 15 Dec 2026)
+- S1_sigkill: 20/20 PASS (wheel stop 0.22–0.24 s after last command).
+- S3_decel: all trials PASS or LIMIT_REPRODUCED as designed (the two INVALID cases from full_02 are recorded and were not loosened).
+- S2_sigstop: 3 of 15 trials FAIL. Nonzero `/cmd_vel_safe` commands after the freeze = 0 (stale-command guard worked). Residual: one stale `RUN`/`PASS` `/gate/state` frame is still published after SIGCONT. Failures are reported, not hidden.
+
+No thresholds or checks were loosened. Package version remains 2.6.0.
+
 ## [2.5.0] - 2026-11-28 — Measured-Velocity Stopping Envelope, Sensor Integrity & Empirical ROS 2 Timing Baseline
 
 ### Added
