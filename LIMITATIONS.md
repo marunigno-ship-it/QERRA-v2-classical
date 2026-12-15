@@ -1,7 +1,7 @@
 # LIMITATIONS of QERRA-v2 Classical
 
-**Last updated:** 7 December 2026  
-**Engine version:** Gate Core v0.6 + QERRA-HSR v0.1 + HSR Telemetry Contract v0.4.0 + ROS 2 Node v0.4.0 (Package metadata v2.5.0)
+**Last updated:** 15 December 2026  
+**Engine version:** Gate Core v0.6 + QERRA-HSR v0.1 + HSR Telemetry Contract v0.4.0 + ROS 2 Node v0.4.0 (Package metadata v2.6.0)
 
 This document is maintained with full transparency as part of QERRA's
 commitment to explainability. The same honesty that applies to the system's
@@ -176,7 +176,7 @@ Under QERRA's strict fail-closed contract, any **single invalid lidar sample** (
 *(Resolved in Gate v0.3 / F1)*: Previously, a scan containing all $+inf$ values returned `(True, None)`, treating a blind sensor as an empty corridor. In v0.3, sensor liveness is verified by requiring `min_raw_lidar_returns >= 5` across the raw 240° scan before corridor masking, tripping `TRIP_SENSOR_INVALID` if the sensor is taped over or disconnected.
 
 **LiDAR freshness watchdog relies on simulated fault injection (V5).**
-In simulation, `LidarPipeline.process()` stamps scan freshness using the current simulation timestamp unless the caller passes `stalled=True`. The Webots controller sets `stalled=True` only when the fault injection switch `QERRA_LIDAR_FAULT` is configured (`freeze` or `stale`) and simulation time exceeds `QERRA_LIDAR_FAULT_SIM_S`. The stale watchdog ($T_{\text{stale}} = 96\text{ ms}$) therefore exercises software timeout recovery under simulated fault injection; it does **not** track real hardware sensor acquisition intervals, hardware bus packet timestamps, or serial driver latencies.
+In simulation, `LidarPipeline.process()` stamps scan freshness using the current simulation timestamp unless the caller passes `stalled=True`. The Webots controller sets `stalled=True` only when the fault injection switch (`QERRA_LIDAR_FAULT`) is configured (`freeze` or `stale`) and simulation time exceeds `QERRA_LIDAR_FAULT_SIM_S`. The stale watchdog ($T_{\text{stale}} = 96\text{ ms}$) therefore exercises software timeout recovery under simulated fault injection; it does **not** track real hardware sensor acquisition intervals, hardware bus packet timestamps, or serial driver latencies.
 
 **Global raw returns vs. forward-arc occlusion boundary (V6).**
 The raw return liveness threshold (`min_raw_lidar_returns >= 5`) counts finite laser returns across the entire 240° Hokuyo scan (667 or 682 beams). In a corridor or room, reflections off lateral walls satisfy this threshold even if the forward-facing center arc is completely obscured, taped over, or blinded. While an obstacle directly ahead in the forward corridor will trigger `TRIP_OBSTACLE` when detected, a dead forward sensor arc with live side walls will not trigger `TRIP_SENSOR_INVALID`.
@@ -263,7 +263,7 @@ Any unhandled tick exception latches `NodeFaultLatch` permanently for the lifeti
 Offline verification (`verify_log.py --replay`) instantiates `GateParams` directly from the `manifest["params"]` block stored in Record 0 of the flight log. A passing replay proves deterministic execution consistency between logged inputs and recomputed outputs under those specific recorded parameters; it does not verify that the recorded parameters were safe, justified, or matched the intended deployment configuration.
 
 **LaserScan metadata validation & REP-117 bounds (v0.3.2 / Phase 3A & 3B).**
-In `_scan_callback()`, incoming `sensor_msgs/LaserScan` messages are validated via `validate_laserscan_metadata()` against a 10-point structural and physical invariant checklist (`metadata_missing`, `beam_count_mismatch`, `stamp_invalid`, `frame_id_invalid`, `angle_increment_invalid`, `angle_bounds_invalid`, `fov_mismatch`, `angle_increment_inconsistent`, `scan_not_centered`, `range_limits_invalid`) and REP-117 range bounds (`range_min`, `range_max`). Malformed metadata, non-positive/`NaN`/`-inf` readings, forward-corridor readings below `range_min` (mapped to `NaN` in `CorridorFilter`), or scans leaving fewer than `min_raw_lidar_returns` (`5`) valid returns within `[range_min, range_max]` fail closed (`TRIP_SENSOR_INVALID`). By contrast, lateral readings below `range_min` (outside the forward corridor) and readings above `range_max` are masked to `+inf` ("no return") and excluded from `raw_valid_points`.
+In `_scan_callback()`, incoming `sensor_msgs/LaserScan` messages are validated via `validate_laserscan_metadata()` against a 10-point structural and physical invariant checklist (`metadata_missing`, `beam_count_mismatch`, `stamp_invalid`, `frame_id_invalid`, `angle_increment_invalid`, `angle_bounds_invalid`, `fov_mismatch`, `angle_increment_inconsistent`, `scan_not_centered`, `range_limits_invalid`) and REP-117 range bounds (`range_min`, `range_max`). Malformed metadata, non-positive/`NaN`/`Inf` readings, forward-corridor readings below `range_min` (mapped to `NaN` in `CorridorFilter`), or scans leaving fewer than `min_raw_lidar_returns` (`5`) valid returns within `[range_min, range_max]` fail closed (`TRIP_SENSOR_INVALID`). By contrast, lateral readings below `range_min` (outside the forward corridor) and readings above `range_max` are masked to `+inf` ("no return") and excluded from `raw_valid_points`.
 
 **Untested live `diff_drive_controller` integration (`TwistStamped`).**
 `QerraGateNode` v0.4.0 natively supports both `geometry_msgs/msg/Twist` and `geometry_msgs/msg/TwistStamped` independently on input and output (`cmd_vel_in_type`, `cmd_vel_out_type`; default `"twist"`), covered by `tests/test_gate_ros2_twist_stamped.py` under real `rclpy`. However, `TwistStamped` output uses the node's own ROS clock stamp (empty `frame_id`, ignoring incoming `header.stamp`), and end-to-end integration against a running `ros2_control` `diff_drive_controller` has not been tested.
@@ -273,6 +273,9 @@ When running with `use_sim_time:=true`, `self.get_clock().now()` is driven exclu
 
 **10 Hz hardware profile staleness vs. reaction-time budget mismatch (`300 ms` vs. `160 ms`).**
 In the 10 Hz scanner profile (`lidar_period_ms = 100.0`, `lidar_stale_ms = 300.0`, `t_react_ms = 160.0`), the staleness threshold (`300 ms`) exceeds the `t_react_us` term (`160 ms`) included in $d_{\text{stop}}(v)$. If a 10 Hz scanner silently freezes, up to `300 ms` of stale scan persistence can elapse before `TRIP_SENSOR_INVALID` triggers—exceeding the `160 ms` reaction allowance in `d_stop`.
+
+**Residual stale `/gate/state` frame after process freeze (Demo 11, recorded).**
+In the headless mock-hardware Demo 11 suite (`tests/demo11/`), a SIGSTOP/SIGCONT freeze of the gate process (S2_sigstop) produces zero nonzero `/cmd_vel_safe` commands after the freeze (the stale-command guard skips them). A residual one-frame window remains: one stale `RUN`/`PASS` `/gate/state` message can still be published after SIGCONT. In full_03 (commit `27734a9`, 15 Dec 2026) this produced 3 FAILs out of 15 S2 trials. The failures are recorded; no threshold was loosened. The residual is a process-scheduling window, not a command leak.
 
 **Observed ROS 2 Timing & Contention Benchmarks (Phase 4 Empirical Baseline).**
 Empirical scheduling jitter and contention metrics were recorded inside an unprivileged Ubuntu 24.04 (`ros:jazzy`) container on a multi-tenant Azure virtual machine (`Linux-7.0.0-1020-azure`, Python 3.12.3, `rmw_fastrtps_cpp`, commit `146bfd973444`):
