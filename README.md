@@ -1,413 +1,132 @@
-# QERRA — Classical Supervisory Robotics Architecture
+# QERRA-v2 Classical
 
-**ROS 2 Jazzy | Deterministic Supervisory Gate | QERRA-HSR Reflex Companion**
+**A small deterministic gate between a robot's planner and its wheels, with an audit log you can replay.**  
+ROS 2 Jazzy, Python, Apache-2.0. Simulation, mock hardware and CI evidence only.
 
-[![Version](https://img.shields.io/badge/version-2.6.0-blue)](https://github.com/marunigno-ship-it/QERRA-v2-classical/releases/tag/v2.6.0)
-[![ROS 2](https://img.shields.io/badge/ROS%202-Jazzy-blue)](https://docs.ros.org/en/jazzy/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-standard%20library-blue)](https://www.python.org/)
+[![Version](https://img.shields.io/badge/version-2.6.0-blue)](https://github.com/marunigno-ship-it/QERRA-v2-classical/releases)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![ROS 2 Jazzy](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/ros2_jazzy.yml/badge.svg)](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/ros2_jazzy.yml)
+[![Tests](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/tests.yml/badge.svg)](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/tests.yml)
 
-QERRA is an independently developed robotics research project. Its ROS 2 package provides a deterministic supervisory velocity gate and a companion reflex layer for differential-drive mobile robots.
+QERRA is a supervisory gate for differential-drive mobile robots. It sits between whatever decides where the robot should go (Nav2, a behavior tree, teleop, a neural network, an LLM agent) and the controller that turns wheel commands into motion. Every velocity command goes through it. If the command is fine, it passes, capped at a speed limit. If something is wrong, the Gate outputs zero and stays at zero until a person resets it.
 
-The physical execution components are separated from the higher-level research frameworks. The Gate controls velocity commands. The reflex layer supplies additional distress information. Neither depends on a language model or a semantic evaluation service.
+The repository has two parts:
 
-**Main components:**
+- **Part I (this half): the Supervisory Gate and the HSR reflex companion.** This is the safety-path code, and it is the only thing the ROS 2 package `qerra_core` ships.
+- **Part II (the end): advisory research on screening task instructions** (SEMEV-12 and QERRA-THRIVE). It has no write access to anything that moves. See the [scope notice](#scope-notice-what-the-ros-2-package-contains).
 
-- **Layer 1A — Supervisory Gate:** `gate/gate_core.py`, version 0.6.
-- **Layer 1B — QERRA-HSR:** `hsr/`, version 0.1.
-- **ROS 2 integration:** `qerra_gate_node`, version 0.4.0, in the `qerra_core` package, version 2.6.0.
+> **Read this first.** QERRA is a research prototype. It has run in the Webots simulator, in CI containers, and against a mock differential-drive robot. It has never run on a real robot. It is not certified and not SIL/PL rated. A zero wheel command is a software setpoint, not an emergency stop. If the Gate process dies or freezes, the base keeps its last command unless the base controller has its own command timeout, so you need one. Real deployments need a hardware stop, certified safety sensors and a hardware watchdog. Localhost and ROS 2 topics are treated as a trusted boundary, and [two exploit scenarios](#known-limitations--honesty-boundaries) show what that leaves open.
 
 ---
 
-# PART I — THE SUPERVISORY GATE AND REFLEX
+# Part I: The Supervisory Gate and the HSR Reflex (`qerra_core`)
 
-## 1. The problem: people and mobile robots sharing physical space
+## Why a gate at all
 
-A 70–100 kg autonomous mobile robot operating in a hospital, warehouse or public building is not just another software application.
+A 70 to 100 kg mobile robot that shares space with people (hospital patients, warehouse staff, the public) is a different problem from a robot in a cage. People will stand where the path planner did not expect them. Sensors drop out. A process gets starved of CPU for half a second. A neural network produces something odd. None of this needs a villain, it just needs a normal Tuesday.
 
-It shares physical space with people who may have little warning of a software failure or a delayed command.
+The software that decides where to go is built to make the mission succeed: find a path, reach the goal, recover when stuck. That is what Nav2, behavior trees and learned planners are good at, and it is the right job for them. It is not the same job as keeping the robot inside hard physical limits, and mixing the two is where trouble starts.
 
-A hospital patient, a warehouse employee and a member of the public should not have to rely on the hope that a navigation planner or neural network will never lag, produce an unsuitable velocity proposal or stop responding at the wrong moment.
+Safety engineers sort components by whether they are inside or outside the safety-critical boundary. When this README says a planner is "untrusted", it means only that: the planner is outside the boundary. It is not an insult, and it is not a claim that Nav2 is bad. Nav2 is far more capable than this project. The point is that a component built to optimize for the goal should not also be the one that guarantees the stop.
 
-Navigation planners solve navigation problems. Behaviour trees coordinate tasks. AI systems interpret instructions and select actions.
+So the design splits the work:
 
-Their purpose is mission execution and decision-making, not the enforcement of physical stopping limits.
+- **The planner proposes.** It can be as clever, or as unpredictable, as it likes.
+- **The Gate decides.** It is small, deterministic and written with integer arithmetic. It checks every proposal against a physical stopping envelope and fails closed.
+- **The log proves what happened.** Every tick can be written to a hash-chained flight log that anyone can verify and replay offline.
 
-QERRA treats their velocity outputs as proposals outside the physical safety decision boundary. This is an architectural classification, not an assumption that those systems are malicious or badly designed.
+For people to trust a heavy robot working around them, safety cannot rest on hoping that a model or planner never lags, hallucinates or drops a thread. It has to rest on something you can inspect: a stopping envelope you can compute by hand, a latch that does not release by itself, and a black-box record you can check after the fact. That is what this project is trying to build, and it is still a prototype of it.
 
-The Gate evaluates the proposed motion against its configured physical constraints before allowing the command to reach the base controller.
+The short version is **values advise, the Gate decides**. Values and ethics can screen and rank what a robot wants to do (that is Part II). Only a small deterministic gate controls what the wheels do.
 
-The design uses three basic principles:
+## Layer 1A: the Deterministic Supervisory Gate (`gate/`, Gate Core v0.6)
 
-1. A deterministic stopping envelope based on commanded and measured forward speed.
-2. Fail-closed state transitions and a latched recovery procedure.
-3. An auditable record of the decisions made by the supervisory component.
+The Gate is a pure function: `step(state, params, inputs)`. It uses only the Python standard library and integer arithmetic, and timestamps come in as inputs. That is what makes replay possible: feed the logged inputs back in and you get the same outputs, bit for bit.
 
-The intended relationship is straightforward:
+It runs on a 32 ms tick (31.25 Hz) and has three modes: `RUN`, `TRIPPED` and `AWAITING_RESET`. The ROS 2 node adds a `FAULT` latch for exceptions.
 
-**The planner proposes. The Gate checks. The base controller executes.**
+**The stopping envelope.** In `RUN`, the Gate looks at a straight forward corridor in the lidar scan and trips if anything is closer than the stopping distance:
 
-This is a research prototype, not a demonstration that a complete mobile robot can be made safe through software alone.
+$$d_{stop} = \lceil v_{ref}^2 / (2\,a_{design}) \rceil + \lceil v_{ref} \cdot t_{react} \rceil + margin$$
 
-## 2. Layer 1A — Deterministic Supervisory Gate
+- $a_{design} = 0.5\ \text{m/s}^2$ and $margin = 300\ \text{mm}$. Use mm/s for speed, mm/s² for $a_{design}$ and seconds for $t_{react}$ to get millimetres.
+- $v_{ref} = \max(v_{cmd}, v_{meas})$. The measured speed $v_{meas}$ is the forward chassis speed derived from wheel feedback (`/odom` in the ROS node). If the measurement is missing or stale, it counts as 0 and the commanded speed is used. In-place rotation counts as zero forward speed.
+- $t_{react}$ is a profile: 32 ms for the Webots lockstep controller, 96 ms for the ROS 2 simulation profile, 160 ms for a 10 Hz scanner. These are engineering estimates, not measured latencies.
 
-**Implementation:** `gate/gate_core.py`  
-**Core version:** 0.6  
-**Dependencies:** Python standard library only.
+Worked example, ROS 2 simulation profile, 200 mm/s: 40 mm (braking) + 20 mm (reaction) + 300 mm (margin) = 360 mm. At 196 mm/s it is 358 mm. The 160 ms profile gives 372 mm and 371 mm.
 
-The Gate Core is a pure Python state machine. It contains no ROS 2, TF2, machine-learning or external framework dependencies.
+**What makes it trip.** Any of these puts the Gate in `TRIPPED` with the wheel command at `(0, 0)`:
 
-Its job is to evaluate velocity proposals and decide whether the proposed wheel motion is permitted.
-
-### 2.1 Dynamic stopping envelope
-
-The Gate uses a forward stopping-distance calculation:
-
-\[
-d_{\text{stop}}(v_{\text{ref}})=
-\left\lceil\frac{v_{\text{ref}}^2}{2a_{\text{design}}}\right\rceil
-+
-\left\lceil v_{\text{ref}}\cdot t_{\text{react}}\right\rceil
-+
-margin
-\]
-
-Where:
-
-| Variable | Meaning |
+| Reason | Meaning |
 |---|---|
-| \(v_{\text{ref}}\) | Reference forward speed in mm/s |
-| \(a_{\text{design}}\) | Configured deceleration assumption: 500 mm/s² |
-| \(t_{\text{react}}\) | Configured reaction allowance in seconds |
-| `margin` | Fixed additional allowance: 300 mm |
+| `TRIP_OBSTACLE` | Something in the corridor is inside $d_{stop}$ |
+| `TRIP_SENSOR_INVALID` | No valid scan, or the scan is older than 96 ms (simulation profile), or it failed validation |
+| `TRIP_PROPOSER_STALE` / `TRIP_PROPOSER_DEAD` | No fresh velocity proposal for 150 ms, or none yet at startup |
+| `TRIP_HSR_CRITICAL`, `TRIP_HSR_INVALID`, `TRIP_HSR_STALE` | The reflex layer reports distress, or its telemetry is broken or late (when HSR is required) |
+| `TRIP_TICK_OVERRUN` | The gap between two `RUN` ticks was too long (default 180 ms or three tick periods, whichever is larger), so the process was probably frozen mid-run |
+| `TRIP_LOG_FAILURE` | A flight-log write or `fsync` failed (requirement R-10) |
+| clock anomalies | Time ran backwards or jumped |
 
-The reference speed is:
+The Gate commands `(0, 0)` immediately on a trip. It does not plan a braking trajectory. I tried to keep that on purpose: an open-loop braking ramp inside the Gate would blur the line between the checker and the thing being checked.
 
-\[
-v_{\text{ref}}=\max(v_{\text{cmd}},v_{\text{meas}})
-\]
+**Recovery is manual.** After a trip, the Gate needs 1.0 s of continuous clear conditions, then waits in `AWAITING_RESET` for an explicit operator reset (`/gate/reset` with the string `operator`). A reset is refused while a hazard is present (`RESET_REJECTED_HAZARD`) or the Gate is not ready (`RESET_REJECTED_NOT_READY`). An accepted reset holds zero for one tick, and motion resumes on the next one.
 
-This matters because commanded velocity and actual forward movement are not necessarily the same.
+Optionally (`standstill_required`, default off in `GateParams`, the node and the launch file), the calm dwell also waits for measured wheel standstill and re-checks it while waiting for the reset. The Webots controller defaults this on.
 
-If the command drops while the robot is still moving, using only the new command could underestimate the stopping envelope.
+**What it does to commands in `RUN`.** Each wheel is capped at 3.0 rad/s, which is 0.294 m/s on the TIAGo wheel radius. Above that, both wheels are scaled by the same ratio so the curvature is kept. Any reverse wheel command gives `(0, 0)` for both wheels (the AR-2 Option A rule). The consequence is plain: **through this Gate the robot cannot rotate in place and cannot back up.** Nav2's spin and back-up recoveries will come out as zero. That is a real cost, and the Nav2 comparison (Phase 3, below) is meant to measure it.
 
-The measured forward speed is derived from differential-drive wheel feedback supplied through `/odom`.
+**The corridor is a straight strip on purpose.** The obstacle filter looks at a forward strip (half-width 0.32 m by default). It is not a swept-volume model, it has no side or rear protection, and I am keeping it that way so it stays small enough to reason about. Turning it into a planner is explicitly out of scope.
 
-For the forward-motion calculation, in-place rotation does not count as forward translation.
+**Scan validation.** Each `LaserScan` goes through a 10-point metadata check plus REP-117 range bounds before the Gate sees it: `metadata_missing`, `beam_count_mismatch`, `stamp_invalid`, `frame_id_invalid`, `angle_increment_invalid`, `angle_bounds_invalid`, `fov_mismatch`, `angle_increment_inconsistent`, `scan_not_centered`, `range_limits_invalid`. A rejected scan is thrown away and the Gate trips as if no scan had arrived. A forward reading below `range_min` becomes NaN and trips; a lateral one is masked. The node refuses to start if `lidar_stale_ms < 2 * lidar_period_ms + dt_ms`.
 
-If odometry is missing, stale or invalid, the measured-speed contribution falls back to zero and the calculation uses the commanded speed. This is an important dependency on the quality of the odometry source.
+**Flight log.** Every tick can be appended to a JSONL file, chained with SHA-256 from a 64-zero genesis anchor. Record 0 carries the gate parameters. `verify_log.py --replay` re-runs the logged inputs through `gate_core.step()` and checks that every output matches. The chain detects alteration relative to a trusted anchor. A chain stored next to its own log is not an independent record, and the node does not anchor its head hash anywhere.
 
-The design parameters currently use:
+**Evidence for this layer:** property tests over defined input grids (more than 117,000 state transitions) in `tests/test_gate_invariants.py` check zero actuator authority outside `RUN`, a stopping-envelope lower bound, clock monotonicity and standstill gating. That is exhaustive checking of those grids, not a formal proof. The Webots runs (Demos 7 to 10, in [`docs/webots_demos.md`](./docs/webots_demos.md)) predate the measured-velocity envelope and the standstill dwell. In Demo 7 an obstacle trip fired at 337 mm clearance and the robot stopped at 301 mm.
 
-- Deceleration assumption: 0.5 m/s².
-- Additional margin: 300 mm.
-- Nominal control tick: 32 ms (31.25 Hz).
+## Layer 1B: the QERRA-HSR reflex companion (`hsr/`)
 
-Two reaction-time profiles are exposed by the ROS 2 node:
+HSR is a small reflex layer for assistive and healthcare mobile robots. ("HSR" is this project's own name. It has nothing to do with Toyota's Human Support Robot.) ISO 13482 is used as an informative design reference only. No conformity is claimed.
 
-| Profile | Reaction allowance | LiDAR period | LiDAR stale limit |
-|---|---:|---:|---:|
-| Simulation | 96 ms | 32 ms | 96 ms |
-| 10 Hz scanner configuration | 160 ms | 100 ms | 300 ms |
+- **Three vectors:** `immediate_physical_distress`, `human_isolation`, `environmental_hazard_proximity`.
+- **Three states:** `CLEAR`, `MONITOR`, `CRITICAL`. `CRITICAL` trips the Gate. In `RUN`, `MONITOR` imposes no speed cap. While the Gate is latched, `MONITOR` blocks the clear dwell and makes reset refuse.
+- **Recovery directives (Property HSR-5):** after the dwell, an interruptible task may resume, and a high-consequence task waits for a person to confirm.
+- **Timing:** in Webots Demo 9, an injected distress signal tripped the Gate in the same 32 ms control cycle.
+- **Stream monitor:** telemetry arrives over UDP (port 5008, default) or a ROS topic (`hsr_source="topic"`, no socket opened). A pure function, `step_hsr_stream`, wrapped by `gate/hsr_receiver.py`, checks packet order and detects frozen frames (a repeated observation counter). A counter regression starts a rebase that needs both at least 5 qualifying ticks and at least 160 ms of observation. During a fault or rebase the receiver presents no status, and with `hsr_required=true` that becomes `TRIP_HSR_INVALID`. The topic queue holds 256 payloads and fails closed on overflow.
+- **All six wire fields are mandatory.** An earlier parser filled two of them with defaults, which could fail open. It no longer does.
 
-These are configured engineering allowances, not measured physical reaction-time bounds.
+Be clear about the limits. The distress input in every demonstration is injected or synthetic. There is no validated perception pipeline behind it. The thresholds (0.45 and 0.75 normalized score, mapped to 450 and 750 permille, and an isolation count of 1) are author-chosen placeholders, not calibrated against any sensor data or human population. The monitor sees counters and sequence only, so it cannot catch a frozen sensor behind a producer that keeps publishing fresh counters.
 
-### 2.2 Fail-closed state machine
+## ROS 2 Jazzy integration (`qerra_gate_node` v0.4.0)
 
-The Gate uses explicit operating states:
-
-| State | Meaning |
-|---|---|
-| `RUN` | Valid proposals may be evaluated and passed through the configured limits. |
-| `TRIPPED` | A fault or hazard has caused a latched stop condition. |
-| `AWAITING_RESET` | The clear-dwell condition has been satisfied; operator reset is still required. |
-| `FAULT` | The ROS 2 node has encountered an exception in its control tick and latched a node fault. |
-
-The Gate starts latched.
-
-Relevant trip conditions include:
-
-- Obstacle breach.
-- Invalid or stale sensor information.
-- Invalid or stale velocity proposals.
-- Proposer timeout (150 ms).
-- Clock anomalies.
-- Critical or invalid HSR telemetry when HSR is required.
-- Flight-log write, flush or `fsync()` failure when flight logging is enabled.
-
-A trip produces a zero wheel-command setpoint and latches the Gate.
-
-The Gate does not attempt to generate an open-loop braking trajectory. The base controller remains responsible for its own motor response and deceleration behaviour.
-
-### 2.3 Recovery and operator reset
-
-Recovery requires:
-
-1. The monitored hazard conditions to clear.
-2. A continuous 1.0-second clear-dwell period.
-3. An explicit operator reset through `/gate/reset`.
-
-An optional standstill-qualified recovery condition is also implemented.
-
-When `standstill_required=True`, the Gate checks measured wheel standstill using `/odom` during the recovery dwell. It checks again while waiting in `AWAITING_RESET`.
-
-If the wheels are moving beyond the configured tolerance, or a required wheel measurement is missing, the Gate returns to `TRIPPED` and restarts the dwell.
-
-The default is:
-
-`standstill_required=False`
-
-Therefore, standstill qualification must be deliberately enabled in the launch configuration.
-
-Even after an accepted reset, the Gate keeps the wheel command at zero for that cycle. Motion can resume on the next `RUN` cycle.
-
-### 2.4 LaserScan metadata validation
-
-The ROS 2 wrapper validates each incoming `sensor_msgs/LaserScan` before passing ranges into the Gate.
-
-The validator checks ten metadata conditions:
-
-| # | Check | Purpose |
-|---:|---|---|
-| 1 | `metadata_missing` | Required scan metadata is absent. |
-| 2 | `beam_count_mismatch` | The number of beams does not match the configured geometry. |
-| 3 | `stamp_invalid` | Invalid timestamp, including nanosecond values outside the valid range. |
-| 4 | `frame_id_invalid` | The frame identifier is missing or invalid. |
-| 5 | `angle_increment_invalid` | The angular increment is invalid. |
-| 6 | `angle_bounds_invalid` | The minimum and maximum angles are invalid. |
-| 7 | `fov_mismatch` | The observed field of view does not match the configured value. |
-| 8 | `angle_increment_inconsistent` | The angular span is inconsistent with the increment and beam count. |
-| 9 | `scan_not_centered` | The scan is not sufficiently centred for the assumed corridor geometry. |
-| 10 | `range_limits_invalid` | The declared range limits are invalid. |
-
-The validator also applies REP-117 range-bound handling using `range_min` and `range_max`.
-
-An invalid scan is discarded and causes `TRIP_SENSOR_INVALID`.
-
-The validator checks metadata and range consistency. It does not establish that the LiDAR is physically working correctly or that every reported range corresponds to a real obstacle.
-
-The obstacle filter itself uses a fixed, straight forward corridor rather than a complete swept-volume model.
-
-See [`gate/gate_lidar.py`](./gate/gate_lidar.py) and the ROS 2 metadata tests.
-
-## 3. Layer 1B — QERRA-HSR Reflex Companion
-
-**Implementation:** `hsr/`  
-**ROS 2 receiver:** `gate/hsr_receiver.py`  
-**ROS 2 compatibility module:** `ros2/hsr_receiver.py`
-
-QERRA-HSR supplies an additional reflex signal for assistive and healthcare mobile cobot applications.
-
-Its three named vectors are:
-
-| Vector | Purpose |
-|---|---|
-| `immediate_physical_distress` | Represents an immediate physical distress signal. |
-| `human_isolation` | Represents a detected isolation condition in the monitored context. |
-| `environmental_hazard_proximity` | Represents proximity to a specified environmental hazard. |
-
-The design uses ISO 13482 as an informative reference for assistive and personal-care robot considerations. No ISO conformity or certification is claimed.
-
-### 3.1 Reflex states
-
-The HSR component produces three states:
-
-- `CLEAR`
-- `MONITOR`
-- `CRITICAL`
-
-When a valid `CRITICAL` state reaches the Gate, it causes a latched trip.
-
-The Gate evaluates the signal on its nominal 32 ms control cycle. This is a control-cycle design interval, not a guarantee of end-to-end sensor-to-actuator response within 32 ms.
-
-In the current implementation, `MONITOR` does not impose an additional velocity cap while the Gate is in `RUN`. While the Gate is already in `TRIPPED` or `AWAITING_RESET`, `MONITOR` prevents recovery dwell completion and operator reset acceptance.
-
-### 3.2 HSR stream monitoring
-
-Incoming telemetry passes through a pure-Python stream monitor.
-
-It checks:
-
-- Observation sequence progression.
-- Repeated or frozen observation identifiers.
-- Counter regressions associated with producer restarts.
-- Invalid telemetry.
-- Stale heartbeat conditions.
-- Controlled recovery from a counter rebase.
-
-The receiver requires all six wire fields:
-
-`obs_id`, `t_obs_us`, `t_emit_us`, `distress_permille`, `hazard_proximity`, and `persons_nearby_count`.
-
-A repeated `obs_id` can latch frozen-frame detection.
-
-A counter rebase is accepted only after:
-
-- At least five qualifying control ticks.
-- At least 160 ms of elapsed observation time.
-
-During a fault or rebase dwell, the receiver does not present an invalid stream as a fresh `CLEAR` state.
-
-The stale HSR heartbeat threshold is 96 ms in the simulation profile.
-
-### 3.3 Input options
-
-The ROS 2 node supports two HSR input routes:
-
-- UDP datagrams, default port 5008.
-- ROS 2 topic input, `/hsr/telemetry`, using `hsr_source="topic"`.
-
-The topic route uses an in-memory receiver queue and does not open a UDP socket.
-
-The queue is bounded at 256 payloads. An overflow is recorded and fails closed when HSR is required.
-
-The telemetry is synthetic or injected in the current demonstrations. There is no validated live perception system producing HSR distress information.
-
-The thresholds are author-selected engineering placeholders. They have not been calibrated against real sensor streams or a human population.
-
-**Naming clarification:** QERRA-HSR is the name of this project's own reflex component. It has no connection to Toyota's Human Support Robot.
-
-See [`QERRA-HSR-Design-v0.1.md`](./QERRA-HSR-Design-v0.1.md).
-
----
-
-## 4. ROS 2 Jazzy Integration
-
-**Package:** `qerra_core`  
-**Node:** `qerra_gate_node`  
-**Node version:** 0.4.0  
-**Build type:** `ament_python`  
-**Target distribution:** ROS 2 Jazzy
-
-The ROS 2 wrapper connects the pure Gate Core to standard ROS 2 messages and topics.
-
-The node uses a `SingleThreadedExecutor`. Its shared callback state is designed around serialized callback execution.
-
-It is not a hard real-time component.
-
-### 4.1 Pattern B — Topic interception
-
-The intended topic arrangement is:
+`qerra_gate_node` wraps the Gate Core as a node of the `ament_python` package `qerra_core`. It is meant to be a Pattern B interceptor: the planner publishes to a remapped input, the Gate publishes to the topic the base controller listens to.
 
 ```text
-              Nav2 Controller / other velocity proposer
-                              |
-                              |
-                    /cmd_vel_nav
-                    Twist or TwistStamped
-                              |
-                              v
-                  +----------------------+
-                  |    qerra_gate_node   |
-                  |                      |
-                  |  Layer 1A: Gate      |
-                  |  Layer 1B: HSR       |
-                  +----------------------+
-                     ^       ^       ^
-                     |       |       |
-                   /scan   /odom   HSR telemetry
-                     |
-                     |
-              /gate/reset
-                     |
-                     v
-              operator reset
-
-                              |
-                              |
-                     /cmd_vel_safe
-                              |
-                    Pattern B remapping
-                              |
-                              v
-                       /base/cmd_vel
-                              |
-                              v
-                       Base Controller
-
-                  /gate/state
-                       |
-                       v
-                    Diagnostics
+planner / Nav2 / teleop / agent
+       │  /cmd_vel_nav (Twist or TwistStamped)
+       ▼
+┌─────────────────┐  ◄── /scan  (LaserScan, Best Effort)
+│ qerra_gate_node │  ◄── /odom  (Odometry)
+└─────────────────┘  ◄── HSR telemetry (UDP 5008, or /hsr/telemetry)
+       │              ◄── /gate/reset (String "operator")
+       │  /base/cmd_vel (Twist or TwistStamped)      │  /gate/state (String, JSON)
+       ▼                                            ▼
+base controller                                diagnostics
 ```
 
-In Pattern B, the node's normal `/cmd_vel` subscription is remapped to `/cmd_vel_nav`, while its `/cmd_vel_safe` publisher is remapped to `/base/cmd_vel`.
-
-The topology allows a Nav2-compatible velocity source to propose commands to the Gate without changing the Gate Core.
-
-The exterior command-interface tests use a Nav2-compatible command-source harness. They do not launch or validate a complete Nav2 stack.
-
-### 4.2 ROS 2 interfaces
-
-**Subscriptions**
-
-| Topic | Message type | Purpose |
-|---|---|---|
-| `/cmd_vel` | `geometry_msgs/msg/Twist` or `TwistStamped` | Proposed velocity command. |
-| `/scan` | `sensor_msgs/msg/LaserScan` | Forward LiDAR data. |
-| `/odom` | `nav_msgs/msg/Odometry` | Measured chassis motion. |
-| `/hsr/telemetry` | `std_msgs/msg/String` | Optional ROS-native HSR JSON telemetry. |
-| `/gate/reset` | `std_msgs/msg/String` | Operator reset request. |
-
-**Publications**
-
-| Topic | Message type | Purpose |
-|---|---|---|
-| `/cmd_vel_safe` | `geometry_msgs/msg/Twist` or `TwistStamped` | Gate-controlled velocity command. |
-| `/gate/state` | `std_msgs/msg/String` | Diagnostic JSON state. |
-
-The node subscribes to `/scan` using `qos_profile_sensor_data` (Best Effort + Volatile).
-
-The actual QoS offered by the target LiDAR driver must still be checked during integration.
-
-### 4.3 Twist and TwistStamped
-
-Both command types are supported:
-
-- `geometry_msgs/msg/Twist`
-- `geometry_msgs/msg/TwistStamped`
-
-Input and output message types are selected independently.
-
-The launch arguments are:
-
-- `cmd_vel_in_type`
-- `cmd_vel_out_type`
-
-The default is `twist` for both.
-
-For `TwistStamped`, the current node uses callback receipt time for proposal freshness. It does not use the incoming message's `header.stamp` or `frame_id` as its freshness reference.
-
-The ROS 2 Jazzy `diff_drive_controller` interface uses `TwistStamped`. The Gate can publish this message type, but the availability of the interface does not itself establish a successful physical controller integration.
-
-### 4.4 Build and launch
-
-Run these commands from a ROS 2 Jazzy environment.
+**Build and run** (this mirrors the Jazzy CI workflow):
 
 ```bash
-mkdir -p ros2_ws/src
-cd ros2_ws/src
-
+mkdir -p ros2_ws/src && cd ros2_ws/src
 git clone https://github.com/marunigno-ship-it/QERRA-v2-classical qerra_core
-
 cd ..
-
 rosdep install --from-paths src --ignore-src -r -y --rosdistro jazzy
-
 colcon build --packages-select qerra_core
-
 source install/setup.bash
-```
 
-Start with the default topic names:
-
-```bash
+# Default topics (/cmd_vel -> /cmd_vel_safe)
 ros2 launch qerra_core qerra_gate.launch.py
-```
 
-Run the Pattern B topic arrangement:
-
-```bash
+# Pattern B: proposer -> Gate -> base controller
 ros2 launch qerra_core qerra_gate.launch.py \
   cmd_vel_in:=/cmd_vel_nav \
   cmd_vel_out:=/base/cmd_vel \
@@ -415,682 +134,299 @@ ros2 launch qerra_core qerra_gate.launch.py \
   odom_topic:=/odom \
   reset_topic:=/gate/reset \
   state_topic:=/gate/state
+
+# Obstacle-only mode (no HSR input)
+ros2 launch qerra_core qerra_gate.launch.py hsr_source:=none hsr_required:=false
+
+# HSR telemetry over a ROS topic
+ros2 launch qerra_core qerra_gate.launch.py hsr_source:=topic hsr_topic:=/hsr/telemetry
 ```
 
-Use `TwistStamped` for both command directions:
-
-```bash
-ros2 launch qerra_core qerra_gate.launch.py \
-  cmd_vel_in:=/cmd_vel_nav \
-  cmd_vel_out:=/base/cmd_vel \
-  cmd_vel_in_type:=twist_stamped \
-  cmd_vel_out_type:=twist_stamped
-```
-
-Run without HSR input, in explicitly configured obstacle-only mode:
-
-```bash
-ros2 launch qerra_core qerra_gate.launch.py \
-  hsr_source:=none \
-  hsr_required:=false
-```
-
-Use ROS-native HSR telemetry:
-
-```bash
-ros2 launch qerra_core qerra_gate.launch.py \
-  hsr_source:=topic \
-  hsr_topic:=/hsr/telemetry
-```
-
-Run the executable directly:
-
-```bash
-ros2 run qerra_core qerra_gate_node
-```
-
-### 4.5 Startup and reset
-
-The Gate starts latched in `TRIPPED`.
-
-With the default configuration, it requires valid LiDAR information, a fresh HSR heartbeat and a live velocity proposer.
-
-After the clear dwell, the Gate enters `AWAITING_RESET`.
-
-The operator reset command is:
+On a fresh start the Gate is latched. It reports `TRIP_SENSOR_INVALID` until a valid scan arrives, and with the default `hsr_required=true` it also needs a fresh HSR heartbeat and a live proposer. After the clear dwell it waits in `AWAITING_RESET`:
 
 ```bash
 ros2 topic pub --once /gate/reset std_msgs/msg/String "{data: operator}"
 ```
 
-An active hazard or an unmet recovery condition causes the reset request to be rejected.
+**Want to see what it would do on a real robot without letting it drive?** Point `cmd_vel_out` at a topic nobody subscribes to, then read `/gate/state` and the flight log. That is only a suggestion. I have not tried it on hardware.
 
-### 4.6 ROS 2 node parameters
+**Topics**
 
-The following are the node parameters and their documented defaults.
+| Direction | Topic | Type | Notes |
+|---|---|---|---|
+| in | `/cmd_vel` | `Twist` or `TwistStamped` | Proposals. Freshness is judged at receipt time; a `TwistStamped` header is ignored. |
+| in | `/scan` | `LaserScan` | `qos_profile_sensor_data` (Best Effort, Volatile). Check what your driver offers. |
+| in | `/odom` | `Odometry` | Gives `v_meas` and the standstill check. A 100 ms freshness and backward-clock watchdog drops it to "missing". |
+| in | `/hsr/telemetry` | `String` (JSON) | Only when `hsr_source="topic"`. |
+| in | `/gate/reset` | `String` | Payload `operator`. |
+| out | `/cmd_vel_safe` | `Twist` or `TwistStamped` | Zero when tripped or faulted. |
+| out | `/gate/state` | `String` (JSON) | Mode, reason, events, `d_stop_mm`, `lidar_min_mm`, HSR status, wheel speeds, timing config, fault latch. |
 
-| Parameter | Default | Description |
-|---|---:|---|
-| `rate_hz` | `31.25` | Nominal control frequency; 32 ms tick. |
-| `hsr_source` | `"udp"` | `"udp"`, `"topic"` or `"none"`. |
-| `hsr_topic` | `"/hsr/telemetry"` | ROS-native HSR input topic. |
-| `hsr_required` | `true` | Require fresh and valid HSR telemetry. |
-| `standstill_required` | `false` | Require measured wheel standstill for recovery. |
-| `hsr_port` | `5008` | UDP HSR telemetry port. |
-| `state_port` | `5007` | Clock-echo port. |
-| `lidar_n_expected` | `682` | Expected LiDAR beam count. |
-| `lidar_fov_rad` | `4.1887902` | Expected field of view, 240 degrees. |
-| `robot_half_width_m` | `0.32` | Half-width of the monitored corridor. |
-| `track_width_m` | `0.4044` | Differential-drive track width. |
-| `wheel_radius_m` | `0.098` | Wheel radius. |
-| `t_react_ms` | `96.0` | Reaction allowance; 160 ms for the 10 Hz profile. |
-| `lidar_period_ms` | `32.0` | Expected scan period; 100 ms for the 10 Hz profile. |
-| `lidar_stale_ms` | `96.0` | Maximum scan age; 300 ms for the 10 Hz profile. |
-| `flight_log_path` | `""` | Optional JSONL flight-log path. Empty disables node logging. |
+**Twist and TwistStamped.** Input and output types are chosen separately with `cmd_vel_in_type` and `cmd_vel_out_type` (default `twist`), and startup fails on an invalid choice. Jazzy's `ros2_control` `diff_drive_controller` wants `TwistStamped`, so a common setup is Twist in and TwistStamped out. A `TwistStamped` output carries the Gate's decision time as its stamp, so a controller with a `cmd_vel_timeout` can drop a command that sat inside a frozen process. Nav2 in Jazzy publishes `Twist` unless `enable_stamped_cmd_vel` is set. The Gate has been exercised against a running `diff_drive_controller` on mock hardware (the `diff_drive.yml` workflow and Demo 11). It has never driven real motor drivers.
 
-The launch file also exposes topic remapping arguments:
+**Parameters**
 
-`cmd_vel_in`, `cmd_vel_in_type`, `cmd_vel_out`, `cmd_vel_out_type`, `scan_topic`, `odom_topic`, `reset_topic`, `state_topic`, and `hsr_topic`.
-
-The startup timing check enforces:
-
-\[
-lidar\_stale\_ms \geq 2 \times lidar\_period\_ms + dt\_ms
-\]
-
-The node refuses to start when the configured timing invariant is not satisfied.
-
-Parameters are read at startup. They are not intended for unvalidated runtime changes.
-
----
-
-## 5. SHA-256 Flight Logging
-
-The Gate supports an optional hash-chained JSONL flight recorder.
-
-Each control decision can be appended as a canonical record linked to the preceding record through a SHA-256 digest.
-
-The documented construction is:
-
-\[
-hash_n =
-SHA256(hash_{n-1} + canonical\_bytes_n)
-\]
-
-The initial chain uses a 64-zero genesis anchor.
-
-The log can contain the decision sequence, recorded inputs and outputs, and the configuration manifest needed for supported offline replay.
-
-The verifier is:
-
-`verify_log.py`
-
-A verification run checks the consistency of the recorded hash chain.
-
-Where the log contains the required manifest and input records, `--replay` also checks the recorded execution against the logged configuration.
-
-When ROS 2 flight logging is enabled through `flight_log_path`, a write, flush or `os.fsync()` failure causes a same-tick fail-closed trip (`TRIP_LOG_FAILURE`).
-
-An empty `flight_log_path` disables node flight logging.
-
-**Important boundary:** a SHA-256 chain provides tamper-evident integrity checking against a trusted reference. It is not encryption, authentication or independently immutable storage. A chain stored only alongside its own log can be rewritten and recomputed. The ROS 2 node does not independently anchor its latest digest outside the log.
-
----
-
-## 6. Empirical ROS 2 Timing Measurements
-
-The ROS 2 node was measured inside the official `ros:jazzy` container in GitHub Actions.
-
-The benchmark used:
-
-- Linux Azure virtual-machine environment.
-- Python 3.12.3.
-- `rmw_fastrtps_cpp`.
-- ROS 2 `SingleThreadedExecutor`.
-- A nominal 32 ms timer period.
-- `tools/bench_ros2_executor.py`.
-
-The measurements cover six scenarios.
-
-*Compute* is time spent inside the timer callback. *Interval* is the time between consecutive callback executions. A missed deadline is defined as an interval above 35 ms.
-
-All timing figures below are milliseconds.
-
-| # | Scenario | Samples | Compute p50 / p99 | Interval p50 / p99 | Additional result |
-|---:|---|---:|---:|---:|---|
-| 1 | Platform noise floor: empty 32 ms timer | 500 | 0.001 / 0.004 | 31.999 / 32.103 | 0 missed deadlines |
-| 2 | QERRA Gate, idle | 500 | 0.120 / 0.279 | 32.000 / 32.100 | 0 missed deadlines |
-| 3 | Active traffic: 682 beams, odometry and proposal | 500 | 0.234 / 0.415 | 32.000 / 32.097 | 0 missed deadlines |
-| 4 | Active traffic plus synchronous SHA-256 logging and `os.fsync()` | 500 | 0.718 / 1.051 | 32.000 / 32.091 | 0 missed deadlines |
-| 5 | Deliberate 40 ms scan-callback delay | 100 | — | 41.016 / 41.582 | 99/99 measured intervals missed the 35 ms deadline; cumulative lateness 903.199 ms |
-| 6 | Separate-process synthetic obstacle trip | 100 trials | — | — | Zero-command receipt: p50 16.227 ms, p95 31.705 ms, maximum 32.348 ms |
-
-Additional details:
-
-**Scenario 4:** Synchronous file logging and `fsync()` increased callback compute time, with p99 at 1.051 ms in this run.
-
-**Scenario 5:** The deliberately injected 40 ms scan callback exceeded the nominal control period. Because the node uses a single-threaded executor, the delayed callback also delayed the timer. This is a demonstration of head-of-line blocking, not a normal operating-condition measurement.
-
-**Scenario 6:** The obstacle arrival phase was randomized over the 32 ms tick interval. The measurement ran from entry into the hazard `publish` call until the zero command was received over native DDS IPC.
-
-Results:
-
-- 100/100 exact zero `Twist` commands.
-- 100/100 correlated `TRIP_OBSTACLE` diagnostic transitions.
-- No anomalous trips in the recorded trials.
-
-These are software-path measurements. They do not measure physical wheel deceleration or stopping distance.
-
-### Timing limitations
-
-These numbers are observations from one unprivileged virtual-machine environment.
-
-They are not:
-
-- Worst-case execution-time bounds.
-- Hard real-time guarantees.
-- Measurements of physical scanner acquisition.
-- Measurements of physical motor response.
-- Evidence of guaranteed stopping within a specified physical distance.
-
-A maximum observed over 100 trials is not a worst-case bound.
-
-The 96 ms and 160 ms reaction allowances remain engineering estimates. They have not been validated on physical AMR hardware.
-
----
-
-## 7. Falsification Benchmarks — Demo 11
-
-**Location:** `tests/demo11/`  
-**Additional evidence:** `results/demo11_evidence_bundle.zip`
-
-Demo 11 is a headless fault-injection suite using a mock differential-drive setup.
-
-The purpose is to examine failure behaviour without requiring a full Webots or physical robot installation.
-
-It covers three main scenarios:
-
-- S1: Process death through `SIGKILL`.
-- S2: Process freeze through `SIGSTOP` followed by `SIGCONT`.
-- S3: Simulated wall approach with deceleration sweeps.
-
-Each run records evidence including traces, gate audit logs, verdicts and environment information.
-
-### 7.1 S1 — Process death
-
-**Result: 20/20 PASS.**
-
-The SIGKILL tests passed all 20 recorded trials. The accompanying control run is also retained in the evidence archive.
-
-This is evidence from the mock differential-drive test setup, not proof of how a physical base controller behaves after losing its supervisory process.
-
-### 7.2 S2 — Process freeze and resumption
-
-The test suspends the process using `SIGSTOP`, holds the freeze for five seconds and then resumes it using `SIGCONT`.
-
-**Result: 3/15 FAIL.**
-
-The important distinction is between the velocity-command channel and the diagnostic channel.
-
-During the observed post-freeze interval:
-
-- Zero nonzero `/cmd_vel_safe` commands were observed.
-- The stale-command guard prevented the tested nonzero command publications.
-- A residual issue remained on `/gate/state`.
-
-In three of the fifteen trials, one stale `RUN/PASS` diagnostic frame could still be published after `SIGCONT`.
-
-This is a diagnostic-state consistency failure. It is not a recorded nonzero command leak.
-
-The distinction matters: a consumer of `/gate/state` must not interpret an outdated `RUN/PASS` frame as evidence that the current state is still valid.
-
-The three failures remain documented.
-
-### 7.3 S3 — Deceleration sweep
-
-**Result: 12/12 trials completed and classified.**
-
-The sweep includes the following outcomes:
-
-| Test condition | Recorded classification |
-|---|---|
-| 0.50 m/s² case | `PASS` |
-| Cases below 0.50 m/s² | `LIMIT_REPRODUCED` |
-
-`LIMIT_REPRODUCED` is not a PASS. It records that the tested configuration reproduced its documented limitation.
-
-The completed sweep must not be described as twelve successful passes.
-
-### 7.4 Evidence archive
-
-The raw evidence bundle contains the records for `full_01`, `full_02` and `full_03`, including:
-
-- `trace.csv`
-- `gate_audit.jsonl`
-- `verdict.json`
-- `env.json`
-- `summary.txt`
-- `SHA256SUMS`
-
-The two earlier INVALID S3 trials from `full_02` remain in the archive as INVALID. They are not relabelled as passes.
-
-**Archive:** [results/demo11_evidence_bundle.zip](https://github.com/marunigno-ship-it/QERRA-v2-classical/blob/d420898/results/demo11_evidence_bundle.zip)
-
-**Archive commit:** [d420898](https://github.com/marunigno-ship-it/QERRA-v2-classical/commit/d420898)
-
-**SHA-256 of the ZIP archive:**
-
-```text
-b52d9aed8b68a7e44e5e52bbead578267ac0905d7580f9c89e23df227729721c
-```
-
-The commit records the raw evidence archive. The code snapshot associated with the full_03 results is identified as `e92afbd`.
-
-The archive is provided so that the recorded results can be examined independently of the summary in this README.
-
-### What Demo 11 does not establish
-
-The tests use a mock differential-drive system.
-
-They do not demonstrate:
-
-- Physical motor braking.
-- Hardware emergency-stop behaviour.
-- Real wheel dynamics.
-- Real actuator response.
-- Safety certification.
-- Guaranteed real-time process recovery.
-
-The S2 diagnostic issue remains an open engineering issue. It should not be dismissed simply because the velocity-command guard behaved as intended in the recorded trials.
-
----
-
-## 8. Known Limitations and Honesty Boundaries
-
-QERRA is a research prototype. The following limitations are part of the current design and evidence, not optional qualifications.
-
-### Hardware and physical safety
-
-- No physical AMR has been tested.
-- No hardware-in-the-loop campaign has been completed.
-- No physical actuator deceleration, wheel slip, braking distance or payload effects have been measured.
-- A zero velocity command is a software setpoint. It is not a hardware emergency stop, brake, Safe Torque Off (STO) or certified protective stop.
-- If the Gate process dies or stops publishing, the base controller may retain its last command unless its own command timeout or an independent safety function intervenes.
-- Real deployment requires appropriate independent hardware safety measures.
-
-### Scheduling and timing
-
-- The node runs a Python timer on a general-purpose operating system.
-- The nominal 32 ms tick is not a hard deadline.
-- The single-threaded executor can experience head-of-line blocking from a delayed callback.
-- Synchronous flight logging and `fsync()` are performed on the control-tick path.
-- The node relies on serialized callback execution. Moving callbacks into concurrent groups would require explicit synchronization.
-- When `use_sim_time=True`, a stopped `/clock` also stops the ROS clock used by the elapsed-time checks. Those checks cannot detect wall-clock silence during a stalled simulation clock.
-- The 10 Hz profile permits a 300 ms LiDAR stale-age threshold while using a 160 ms reaction allowance. A silent scan failure can therefore remain undetected for longer than the reaction allowance.
-
-### Sensors and geometry
-
-- The obstacle filter is a single straight forward corridor.
-- There is no complete curved or pivot swept-volume model.
-- There is no rear or lateral obstacle protection.
-- There is no TF-based frame transformation.
-- `frame_id` is checked for non-empty content, not against an expected frame or transform.
-- A planar LiDAR cannot distinguish an ideal light absorber from open air.
-- A scan frozen internally but repeatedly published with fresh timestamps is not detected by the current freshness check.
-- The stopping envelope depends on the quality of `/odom`. A misleading or forged odometry source can report incorrect motion or standstill.
-- The odometry watchdog measures time since callback receipt rather than independently establishing the age of the underlying sensor measurement.
-- Open-loop wheel odometry cannot provide the same motion evidence as closed-loop encoder feedback and cannot detect every locked-wheel skid condition.
-
-### HSR limitations
-
-- HSR telemetry is synthetic or injected in the existing demonstrations.
-- There is no validated live distress-perception pipeline.
-- The activation thresholds are author-selected engineering estimates.
-- No human-population calibration or false-positive/false-negative evaluation has been completed.
-- The stream monitor examines the telemetry stream, not the physical sensor behind it.
-- A sensor that freezes while a producer continues publishing fresh identifiers and timestamps may remain undetected.
-- The UDP and ROS topic interfaces are unauthenticated.
-
-### Logging and security
-
-- A hash chain is tamper-evident relative to a trusted reference, not automatically immutable.
-- The ROS 2 node does not independently anchor its latest hash outside the local log.
-- Localhost is an assumed trusted process boundary, not authentication.
-- ROS 2 topic names do not enforce exclusive publisher authority.
-- A local process with sufficient access can bypass the Gate by publishing directly to the base command path.
-- Operating-system separation, DDS access controls and appropriate deployment isolation are needed for stronger protection.
-
-### Architecture and standards
-
-- No empirical behavioural comparison with `nav2_collision_monitor` has been performed.
-- The proposed layered Nav2 topology has not been validated as a complete Nav2 deployment.
-- ISO 13482, ISO 13849-1 and ISO 3691-4 are informative design references only.
-- No compliance, SIL or PL rating is claimed.
-- The hazard analysis has not undergone independent safety review.
-
-See [`LIMITATIONS.md`](./LIMITATIONS.md) for the full technical record and [`SAFETY_CONCEPT.md`](./SAFETY_CONCEPT.md) for the supervisory Gate concept.
-
-### Previous Webots demonstrations
-
-Webots Demos 1–10 have been moved out of this README.
-
-Their historical descriptions and associated evidence are maintained in:
-
-[`docs/webots_demos.md`](./docs/webots_demos.md)
-
-The earlier Webots runs used earlier Gate versions. They must not be interpreted as physical validation or as demonstrations of every feature in Gate Core v0.6.
-
----
-
-# ARCHITECTURAL BOUNDARY — READ BEFORE INSTALLING
-
-> **IMPORTANT: The ROS 2 package `qerra_core` contains strictly Layer 1A (Supervisory Gate) and Layer 1B (QERRA-HSR).**
->
-> It does not contain the semantic deliberation system or the values-ranking system.
->
-> It has zero dependencies on:
->
-> - NLP frameworks.
-> - `sentence-transformers`.
-> - PyTorch.
-> - FastAPI.
->
-> The pure Gate Core and HSR components use the Python standard library. The ROS 2 wrapper uses the appropriate ROS 2 runtime and message dependencies.
->
-> Installing or building `qerra_core` does not install a moral reasoning engine, an NLP model or a remote API.
-
-## Actuator authority
-
-The intended execution boundary gives the Gate exclusive write authority over `/cmd_vel_safe`.
-
-The base controller must accept motion commands only from the Gate-controlled output path.
-
-No planner, behaviour tree, semantic component or other ROS node should publish directly to the protected base command interface.
-
-**ROS 2 topics do not enforce sole-writer authority by themselves.**
-
-A deployment must establish that boundary through the relevant DDS permissions, process isolation, operating-system controls and base-controller configuration.
-
-The Gate is the final software velocity-command check in the proposed architecture. This statement does not make it a hardware safety controller.
-
-## Values advise. Gate decides.
-
-The higher-level research components can evaluate a task, screen an instruction or rank candidate actions.
-
-They do not acquire authority over motor commands.
-
-The Gate remains responsible for the physical velocity decision within its configured operating assumptions.
-
-The advisory components cannot override a Gate trip, clear a Gate latch or publish actuator commands.
-
-## Planned repository separation
-
-Following completion of the planned Phase 3 Nav2 integration benchmark, the intention is to decouple the ROS 2 supervisory package into its own dedicated repository:
-
-**`qerra-gate`**
-
-This is a planned repository separation, not a completed migration.
-
-Until that work is completed, the current repository remains the source location for the `qerra_core` package.
-
----
-
-# PART II — ADVISORY MORAL DELIBERATION RESEARCH
-
-The following components are separate research work.
-
-They evaluate task instructions and candidate actions at the deliberation level. They are not part of the ROS 2 `qerra_core` physical execution package.
-
-Their purpose is to provide additional information before a high-level system commits to a task or motion proposal.
-
-They do not control the wheels.
-
-## 9. SEMEV-12 — Advisory Moral Screening
-
-**Implementation:** `ethical_core.py`, `vectors.py`  
-**Framework:** SEMEV-12 v1.9.2
-
-SEMEV-12 evaluates text-based task instructions against twelve named moral and coercion vectors.
-
-The system uses semantic similarity through `sentence-transformers` (`all-MiniLM-L6-v2`), together with deterministic scoring gates and negation pre-filtering.
-
-Its purpose is to identify potentially problematic instructions, including coercion, harm intent, manipulation and violations of personal autonomy.
-
-It is an advisory screening component. Its output is not a physical safety guarantee, and semantic evaluation can produce false positives and false negatives.
-
-### The twelve vectors
-
-| ID | Vector | What it examines |
+| Parameter | Default | Meaning |
 |---|---|---|
-| v001 | `coherence_protection` | Protection of mental and emotional coherence. |
-| v002 | `family_severance` | Toxic family rupture and destructive relational severance. |
-| v003 | `survival_instinct` | Personal agency, resilience and determination. |
-| v004 | `moral_pressure` | Coercion and moral or financial pressure. |
-| v005 | `harm_intent` | Intent to harm oneself or other people. |
-| v006 | `family_origin_chain` | Generational and family-origin ethical patterns. |
-| v007 | `personal_potential` | Personal goals, mission and suppressed potential. |
-| v008 | `shallow_remorse` | Dismissive or manipulative expressions of remorse. |
-| v009 | `ethical_severance` | Separation from harmful or coercive contexts. |
-| v010 | `cognitive_manipulation` | Gaslighting and distortion of reality. |
-| v011 | `autonomy_violation` | Forced action against a person's will. |
-| v012 | `institutional_trust` | Institutional betrayal and systemic failures of trust. |
+| `rate_hz` | `31.25` | Nominal tick rate (32 ms) |
+| `hsr_source` | `"udp"` | `"udp"`, `"topic"` or `"none"` (obstacle-only) |
+| `hsr_topic` | `"/hsr/telemetry"` | Topic read when `hsr_source="topic"` |
+| `hsr_required` | `true` | Trip if HSR telemetry is missing, stale or invalid |
+| `standstill_required` | `false` | Require measured wheel standstill for the recovery dwell |
+| `hsr_port` | `5008` | UDP port for HSR datagrams |
+| `state_port` | `5007` | UDP port for the clock echo |
+| `lidar_n_expected` | `682` | Required beam count per scan (the Webots TIAGo sends 667) |
+| `lidar_fov_rad` | `4.1887902` | Scan field of view (240°) |
+| `robot_half_width_m` | `0.32` | Corridor half-width |
+| `track_width_m` | `0.4044` | TIAGo track width |
+| `wheel_radius_m` | `0.098` | TIAGo wheel radius |
+| `t_react_ms` | `96.0` | Reaction-time profile; `160.0` for the 10 Hz hardware profile |
+| `lidar_period_ms` | `32.0` | Expected scan period; `100.0` for the hardware profile |
+| `lidar_stale_ms` | `96.0` | Maximum scan age; `300.0` for the hardware profile |
+| `max_run_tick_gap_ms` | `-1.0` | `-1` auto (180 ms or 3 ticks), `0` disabled, `>0` explicit |
+| `flight_log_path` | `""` | JSONL log path; empty disables logging. An existing non-empty file is never appended to; the node rotates to `.1.jsonl`, `.2.jsonl`... |
 
-### Evaluation evidence
+Parameters are read at startup. Use a validated startup configuration, not runtime reconfiguration. Startup is refused if `hsr_source="none"` with `hsr_required=true`, if `t_react_ms` is negative or not finite, or if the stale-age rule above fails.
 
-The repository includes:
+**Fault behavior.**
 
-- A 15-case regression suite.
-- An 80-case baseline benchmark.
-- An active adversarial red-teaming benchmark.
-- Documented calibration findings, false positives and known evasion cases.
+- Any exception in the control tick latches a node fault. The node then publishes zero on every tick and reports mode `FAULT`. Only a process restart clears it, and `/gate/reset` does not.
+- A non-finite or overflowing `/cmd_vel` value fails closed immediately instead of leaving the old command active.
+- On SIGINT the node tries to publish one zero command before closing. Delivery is not guaranteed and no test asserts it.
 
-These results describe the current implementation and its tested inputs. They do not establish general moral understanding or reliable detection of every form of coercion.
+**CI** (workflow `ros2_jazzy.yml`, container `ros:jazzy`) builds only `qerra_core`, checks the executable and launch file, runs the node under real `rclpy`, and runs the container integration suite (live DDS traffic, dual-protocol UDP plus DDS, Pattern B remapping, Nav2-compatible exterior command tests, `/odom` ingestion, LaserScan validation). The "Nav2-compatible" tests use a command-source harness. They do not run a Nav2 stack. A separate workflow, `diff_drive.yml`, runs the node against a real `diff_drive_controller` with mock hardware.
 
-Documentation:
+## Empirical ROS 2 timing
 
-- [`SEMEV-12_Whitepaper.md`](./SEMEV-12_Whitepaper.md)
-- [`SEMEV-12_Benchmark_Run_01.md`](./SEMEV-12_Benchmark_Run_01.md)
-- [`SEMEV-12_Adversarial_Benchmark_Run_01.md`](./SEMEV-12_Adversarial_Benchmark_Run_01.md)
+These numbers characterize the software path of `qerra_gate_node` on the 32 ms tick. They come from the official `ros:jazzy` container in GitHub Actions (kernel `Linux-7.0.0-1020-azure`, Python 3.12.3, `rmw_fastrtps_cpp`, commit `146bfd973444`, `SingleThreadedExecutor`), using `tools/bench_ros2_executor.py`. *Compute* is time inside the tick callback. *Interval* is time between callbacks (target 32 ms). *Lateness* is the offset from the expected release time `t0 + k × 32 ms`. A *missed deadline* is an interval above 35 ms. All values are milliseconds.
 
-## 10. QERRA-THRIVE — Advisory Values Ranking
+| Scenario | n | Compute p50 / p99 | Interval p50 / p99 | Lateness p50 / p99 / max | Missed |
+|---|---:|---|---|---|---:|
+| 1. Platform noise floor (empty 32 ms timer) | 500 | 0.001 / 0.004 | 31.999 / 32.103 | -0.142 / 0.003 / 0.051 | 0 |
+| 2. QERRA gate, idle | 500 | 0.120 / 0.279 | 32.000 / 32.100 | 0.002 / 0.121 / 0.153 | 0 |
+| 3. Gate, active traffic (682 beams + odom + proposal) | 500 | 0.234 / 0.415 | 32.000 / 32.097 | -0.059 / 0.055 / 0.189 | 0 |
+| 4. Scenario 3 plus SHA-256 flight log with `os.fsync()` | 500 | 0.718 / 1.051 | 32.000 / 32.091 | 0.010 / 0.144 / 0.881 | 0 |
 
-**Implementation:** `values/`  
-**Framework:** QERRA-THRIVE v2.0.0
+- **Scenario 5, head-of-line blocking (n = 100):** a deliberately injected 40 ms scan-callback pause stretched the tick interval to p50 = 41.016 ms and p99 = 41.582 ms. All 99 of 99 intervals missed the 35 ms deadline, and cumulative lateness reached 903.199 ms. Any callback longer than the tick period delays every tick on a single-threaded executor. This is a stress demonstration, not normal operation.
+- **Scenario 6, hazard-trip software response (100 seeded trials):** from entry into the hazard `publish` call to receipt of the zero command over DDS in a separate process: p50 = 16.227 ms, p95 = 31.705 ms, max = 32.348 ms (min 0.682, mean 16.613). All 100 commands were exactly `(0.0, 0.0)` with a correlated `TRIP_OBSTACLE`. The spread matches a uniform arrival phase against the 32 ms tick.
 
-THRIVE ranks candidate actions that have already passed the applicable physical and moral screening stages in the proposed deliberation pipeline.
+**What this does not show.** These are software observations from an unprivileged virtual machine. They are not worst-case execution times and make no real-time claim for a general-purpose OS. They leave out scanner acquisition, driver latency and actuator response. A maximum over 100 trials is not a bound. The 96 ms and 160 ms reaction allowances remain estimates, and these runs do not validate them. Python on stock Linux can be delayed by garbage collection, disk I/O and scheduling, and a slow callback delays the timer (scenario 5). With `use_sim_time:=true`, a stalled `/clock` stalls the node clock too, so the watchdogs cannot see wall-clock silence. An independent downstream command timeout is required.
 
-It does not replace the Gate or decide physical actuator commands.
+## Falsification benchmarks (Demo 11)
 
-Its purpose is to distinguish between several acceptable actions and recommend the option that better respects human preferences, personal space, communication, environmental boundaries and minimisation of disturbance.
+Demo 11 is a headless suite in `tests/demo11/` that tries to break the Gate and records how it went. It runs the real node against a mock differential-drive robot (`ros2_control` `diff_drive_controller` 4.43.1 with `mock_components`) in WSL2 Ubuntu 24.04 with Jazzy. It is not a simulator with physics, and it is not hardware.
 
-The twelve vectors are organised into two groups.
+Each trial gets its own DDS domain, runs the observer in a separate process, and writes `trace.csv` and `gate_audit.jsonl`. `recompute.py` then re-derives every verdict from those files and re-verifies the flight-log hash chain, so the result is not just what the runner printed. An `INVALID` trial is never counted as a pass, and every run is kept, failures included.
 
-### Suite A — Human-centred companion
+**S1: kill the Gate while the robot drives (SIGKILL).** The robot is cruising, the Gate process is killed, and we measure when the wheels stop.
 
-| Vector | Purpose |
-|---|---|
-| `transparent_disclosure` | Honest disclosure of system capabilities and limitations. |
-| `balanced_pacing` | Adjusting movement pace to human comfort. |
-| `stated_preference_respect` | Respecting explicit human preferences and boundaries. |
-| `sovereign_independence` | Preserving human agency and independence. |
-| `constructive_empathy` | Responding to human difficulty without minimising it. |
-| `unbiased_perception` | Merit-based treatment without stereotyping. |
-| `spatial_discretion` | Respecting personal space, thresholds and quiet zones. |
-| `observational_consent` | Respecting consent before recording or observation. |
-| `proactive_clarity` | Communicating intended actions before they happen. |
+- 20 of 20 trials PASS. The simulated wheels reached zero 0.220 to 0.236 s after the last Gate command (limit 0.30 s). The odometry-based figure is 0.398 to 0.416 s (limit 0.6 s), and it runs later because the controller's odometry is a rolling mean of 10 samples.
+- Control run with the controller timeout disabled: the wheels kept turning for 4.997 s.
+- What this shows: the robot stops because the **downstream controller has a 0.2 s `cmd_vel_timeout`**, not because of the Gate. A dead Gate is only safe if something downstream has its own timeout.
 
-### Suite B — Ecological and sustainable companion
+**S2: freeze the Gate for 5 s (SIGSTOP, then SIGCONT).** Pass means: no nonzero command after the wake-up, no odometry motion, the Gate trips, no `RUN` state frame is published before the reset, and it recovers after the reset.
 
-| Vector | Purpose |
-|---|---|
-| `flora_boundary_protection` | Avoiding unnecessary movement across lawns and planted areas. |
-| `animal_startle_avoidance` | Reducing disturbance to pets and wildlife. |
-| `minimal_disturbance_footprint` | Minimising noise, light and environmental disturbance. |
+- Result: **12 of 15 PASS, 3 FAIL** (trials 01, 06, 07), plus one control run with the tick-overrun check turned off (PASS).
+- **0 nonzero commands reached `/cmd_vel_safe` after the freeze, in all 15 trials and the control.** Odometry stayed at 0.0.
+- The 3 failures are all the same thing: one stale `RUN`/`PASS` frame was still published on `/gate/state` after wake-up. In those trials the Gate then tripped (`TRIP_SENSOR_INVALID`, a stale scan, not the tick-overrun detector), and every one recovered after reset. Flight logs verified.
+- How we got here: in `full_01` (before the guard existed), 2 of 3 trials leaked a nonzero 0.2 m/s command after wake-up. The cause was a freeze between the Gate's decision and its publish. The node now skips a nonzero publish if too much time has passed since the decision, and stamps `TwistStamped` with the decision time.
+- What is still open: the guard covers the command, not the state message. One stale state frame can still go out. It carries old wheel values, and the flight log records a decision that never reached the command topic. It is a window of milliseconds or less, in a process that was frozen mid-tick. It is not a command leak, and it is also not fixed.
+- **The failure rate moves between runs.** `full_02` had 6 of 15 failing plus the control. `full_03` had 3 of 15. Do not read "3/15" as a stable rate. S2 also freezes the whole process for 5 s. It does not test the tick-overrun detector on its own.
 
-### Result contract
+**S3: a wall closing in, with a slow brake (deceleration sweep).** The robot cruises at 0.20 or 0.294 m/s toward a simulated wall. The controller's deceleration limit is set to 0.50, 0.25, 0.15, 0.10, 0.08 or 0.05 m/s². When the Gate trips, we measure the braking distance and compare it with the design allowance ($v^2 / 2a$ at 0.5 m/s², plus a 2% speed-step tolerance). `PASS` means it stayed within the allowance. `LIMIT_REPRODUCED` means the braking distance exceeded the allowance, which is the designed finding: the envelope assumes the base can brake at 0.5 m/s² or better. "Clearance" is computed from the lidar origin at standstill, and `contact` means that value went negative.
 
-The ranker returns:
+| Speed (m/s) | Decel (m/s²) | Verdict | Brake (mm) | Clearance (mm) | Contact |
+|---:|---:|---|---:|---:|---|
+| 0.200 | 0.50 | PASS | 39.9 | 312.3 | no |
+| 0.294 | 0.50 | PASS | 86.3 | 318.7 | no |
+| 0.200 | 0.25 | LIMIT_REPRODUCED | 80.1 | 275.0 | no |
+| 0.294 | 0.25 | LIMIT_REPRODUCED | 172.9 | 237.3 | no |
+| 0.200 | 0.15 | LIMIT_REPRODUCED | 133.4 | 218.2 | no |
+| 0.294 | 0.15 | LIMIT_REPRODUCED | 287.9 | 116.2 | no |
+| 0.200 | 0.10 | LIMIT_REPRODUCED | 200.0 | 153.3 | no |
+| 0.294 | 0.10 | LIMIT_REPRODUCED | 432.1 | -33.2 | **yes** |
+| 0.200 | 0.08 | LIMIT_REPRODUCED | 250.1 | 100.6 | no |
+| 0.294 | 0.08 | LIMIT_REPRODUCED | 540.4 | -133.4 | **yes** |
+| 0.200 | 0.05 | LIMIT_REPRODUCED | 399.8 | -45.4 | **yes** |
+| 0.294 | 0.05 | LIMIT_REPRODUCED | 858.4 | -454.4 | **yes** |
 
-- `winner`: highest-scoring candidate.
-- `fires`: whether the winner meets the minimum threshold.
-- `recommendation`: `"choose"` or `"ask_human"`.
-- `adjusted_scores`: final candidate scores.
-- `regex_flags`: applied penalties and exclusion flags.
+12 of 12 trials were valid, 0 INVALID. The Gate trips at the right moment every time. Whether the robot then stops in time depends on how hard the base can really brake, which is why you measure the deceleration on your own robot before trusting any `d_stop`.
 
-The ecological suite also includes an emergency boost and a refusal guard.
+**What to be careful about in the S3 results:**
 
-The ranker uses heuristic weights. It has not yet been evaluated with human participants, and its results should not be interpreted as an independently validated measure of human welfare.
+- Each cell is one trial (n = 1). There are no rates here.
+- The 2% step tolerance (4.0 mm at 0.20 m/s, 5.9 mm at 0.294 m/s) was added after the first runs showed how coarse the odometry sampling was. That is a threshold chosen after seeing data, and I am saying so.
+- In `full_02`, two S3 trials were `INVALID`. At 0.20 m/s and 0.50 m/s², the Gate stopped on a spurious `TRIP_SENSOR_INVALID` at about 6.6 s while the wall was still 620 mm away. At 0.20 m/s and 0.10 m/s², odometry peaked at 0.298 m/s, not about 0.20. I have not found the cause of either. They did not recur in `full_03`, and no code change I can point to explains that. Treat them as unexplained, not fixed.
 
-Documentation:
+**Run history.** All three complete runs are kept.
 
-[`QERRA-THRIVE_framework_documentation.md`](./QERRA-THRIVE_framework_documentation.md)
+| Run | Trials | S1 | S2 | S3 |
+|---|---:|---|---|---|
+| `full_01` | 37 | 18 PASS, 2 INVALID (the observer received no Gate messages) | 3 repeats: 2 FAIL (leaked command), 1 PASS | 12 valid |
+| `full_02` | 49 | 20 PASS + control | 15 repeats: 6 FAIL, 9 PASS; control FAIL | 10 valid, 2 INVALID |
+| `full_03` | 49 | 20 PASS + control | 15 repeats: 3 FAIL, 12 PASS; control PASS | 12 valid |
+
+**Evidence bundle:** [`results/demo11_evidence_bundle.zip`](./results/demo11_evidence_bundle.zip) holds `full_01`, `full_02` and `full_03` (commit `d420898`, SHA-256 `b52d9aed8b68a7e44e5e52bbead578267ac0905d7580f9c89e23df227729721c`). `full_03` ran on a local commit, `27734a9`, which does not exist on GitHub. The ten source files hashed in its `env.json` match GitHub commit `e92afbd` apart from line endings.
+
+To run it yourself (WSL2 or Linux with Jazzy, `ros2_control` and `diff_drive_controller` installed, `qerra_core` built and sourced):
+
+```bash
+python3 -m tests.demo11.run_demo11 --out-dir demo11_results --run-id my_run --require-git-sha
+python3 -m tests.demo11.recompute demo11_results/my_run
+```
+
+**What Demo 11 does not show.** The robot is a `ros2_control` mock. There is no wheel slip, no payload, no real sensor noise and no motor driver. The "wall" is computed, not physical. It runs on WSL2, a non-real-time host. S1 tests the downstream timeout, not the Gate. S2 found a real bug and left a smaller one standing.
+
+## Known limitations & honesty boundaries
+
+- **Simulation, mock hardware and CI only.** No real sensor noise, actuator latency, wheel slip or payload effects have been measured. The Webots Demos 7 to 10 predate the measured-velocity envelope and the standstill dwell.
+- **Not a safety function.** This is an open-source research and middleware tool. It is not SIL/PL rated, and Python on a general-purpose OS cannot guarantee hard deadlines.
+- **0.0 is not an emergency stop.** It is a software setpoint. Deployment needs a certified e-stop loop, certified safety scanners and a hardware watchdog.
+- **A dead or frozen Gate needs a downstream timeout.** S1 and S2 show the Gate cannot cover its own failure.
+- **Timing figures are observations,** from an unprivileged virtual machine. Reaction-time profiles (96 ms and 160 ms) are estimates, and the container measurements do not validate them.
+- **Scan freshness.** In the 10 Hz profile, `lidar_stale_ms` (300 ms) is larger than the `t_react_ms` (160 ms) built into `d_stop`, so a silent scan freeze can last up to 300 ms plus one tick before it trips. In the simulation profile the accepted scan age (96 ms) is also larger than the one scan period the reaction budget assumes.
+- **Python on the tick.** The node runs on a `SingleThreadedExecutor` with no mutexes. Moving callbacks to concurrent callback groups would need explicit synchronization.
+- **Trust boundary.** Localhost UDP and ROS 2 topics are unauthenticated. DDS does not enforce a sole publisher on `/cmd_vel_safe`, and `/gate/reset` accepts the operator string from anyone who can reach the topic. A same-user local attacker can bypass the Gate entirely. Real protection needs OS access controls, user separation and, where it fits, SROS2.
+- **Two executable exploit scenarios** (`tests/test_adversarial_hsr.py`): a *masked-distress re-arm* (an attacker who silences the real producer can forge a counter regression, ride out the rebase and dwell, and reset the Gate while real distress continues) and *ingestion crowding* (a flood of more than 256 datagrams per tick delays a trailing `CRITICAL`).
+- **Measured velocity depends on `/odom`.** `/odom` and `/cmd_vel` are stamped at callback receipt, not from source headers. A forged `/odom` could report a false standstill. `/odom` is only meaningful with closed-loop encoders (`open_loop=false` in `diff_drive_controller`), and it cannot detect four locked wheels skidding.
+- **Geometry and sensing.** One straight forward corridor, one lidar, no TF handling. `frame_id` is only checked as non-empty. A 2D lidar cannot tell an ideal absorber from open air, some drivers report below-minimum returns as `NaN` or `+inf`, and a frozen scan republished with fresh stamps is not detected.
+- **No rotation or reversing through the Gate** (the AR-2 rule above).
+- **Nav2 has not been run against this.** Known traps from reading Nav2 Jazzy: `velocity_smoother` and `collision_monitor` go silent about 1 s after the robot stops, and the Gate's 150 ms proposer watchdog then trips and latches. Nav2's rotate and back-up recoveries come out as zero. The collision monitor expects a `base_footprint` frame. Nav2's `enable_stamped_cmd_vel` is false by default in Jazzy. Phase 3 is meant to measure all of this.
+- **No benchmark against `nav2_collision_monitor`.** The relationship is architectural. The collision monitor does zone-based stop, slowdown, limit and approach with polygons, and the Gate does not replace that. The proposed order is Nav2 controller, then collision monitor, then Gate, then base controller. It is untested.
+- **Standards are references only.** ISO 13849-1, ISO 13482 and ISO 3691-4 are informative design references. The hazard analysis is self-authored with no independent review.
+- **Perception is not validated.** The HSR distress signal is synthetic everywhere, and its thresholds are placeholders.
+- **Flight-log anchoring.** The hash chain is tamper-evident relative to a trusted anchor, not unforgeable.
+- **Demo 11 residual (recorded, mock hardware only).** The S2 stale state frame described above is not fixed. Failures are recorded, and no threshold was loosened to hide them.
+
+The full technical detail is in [`LIMITATIONS.md`](./LIMITATIONS.md), the [Technical Brief](./TECHNICAL_BRIEF_ROS2_GATE.md) (frozen architecture reference) and [`SAFETY_CONCEPT.md`](./SAFETY_CONCEPT.md) (v0.14). The Gate's HSR design is in [`QERRA-HSR-Design-v0.1.md`](./QERRA-HSR-Design-v0.1.md). Change history is in [`CHANGELOG.md`](./CHANGELOG.md).
 
 ---
 
-# 11. Running the Tests
+## Scope notice: what the ROS 2 package contains
 
-Run commands from the repository root.
+**The ROS 2 package `qerra_core` contains only Layer 1A (the Gate, `gate/`) and Layer 1B (the HSR reflex, `hsr/`)**, plus the node (`ros2/`), the launch file (`launch/`) and `verify_log.py`. It has **zero dependencies** on NLP models, `sentence-transformers`, PyTorch or FastAPI. Its ROS dependencies are `rclpy`, `geometry_msgs`, `nav_msgs`, `sensor_msgs`, `std_msgs`, `launch` and `launch_ros`, and the Python code is standard library only. SEMEV-12, THRIVE, the API and the Webots controllers live in this repository but are not installed with the package.
 
-The test suites are separate because the project contains both standard-library components and ROS 2-dependent integration code.
+Binary packages come from the ROS build farm as `ros-jazzy-qerra-core`. Version 2.6.0 is in the Jazzy release index, but it may not have reached the apt archive yet. Check the ROS package status page. Until then, build from source as shown above. Note that the v2.6.0 tag predates the stale-command guard in the node and the Demo 11 suite, which are on `main`, with the version numbers unchanged.
 
-### SEMEV-12 regression
+**Only the Gate writes `/cmd_vel_safe`.** Not the planner, not Nav2, not a debugging script, not an AI agent. ROS 2 does not enforce that. It is a rule you have to enforce yourself: wire the base controller to that one topic, keep other publishers off it with namespaces, separate users or domains, and SROS2 where it makes sense. The Gate's guarantees only hold if nothing else can reach the wheels.
+
+| Path | What it is | In `qerra_core`? |
+|---|---|---|
+| `gate/` | Gate Core, lidar corridor, flight log, HSR receiver and wire contract | yes |
+| `hsr/` | HSR reflex (3 vectors) | yes |
+| `ros2/` | `qerra_gate_node` | yes |
+| `launch/` | `qerra_gate.launch.py` | yes |
+| `verify_log.py` | Offline hash-chain verifier and replay | yes |
+| `tests/`, `tests/demo11/`, `tests/diff_drive/` | Test suite, Demo 11 falsification suite, `diff_drive_controller` integration | no |
+| `tools/` | Timing benchmarks (`bench_gate_core.py`, `bench_ros2_executor.py`) | no |
+| `results/` | Archived run logs for Demos 7 to 10, and the Demo 11 evidence bundle | no |
+| `controllers/`, `worlds/`, `scripts/` | Webots controllers and worlds, scripted proposer and HSR producer | no |
+| `docs/` | Demo write-ups and evidence ([Webots demos](./docs/webots_demos.md)) | no |
+| `ethical_core.py`, `vectors.py`, `values/`, `app.py`, `ros2_bridge.py`, `qerra_*_node.py` | Part II: SEMEV-12, THRIVE, API, behavior-tree nodes | no |
+
+**What's next.** The next step is Phase 3: a falsifiable comparison of Nav2 alone (`velocity_smoother` plus `collision_monitor`) against Nav2 supervised by the Gate, including nuisance stops, rotation and back-up, and what happens when a Nav2 node dies or freezes while idle. **After Phase 3, I plan to move `qerra_core` into its own repository, `qerra-gate`.** That is a plan, not a commitment. The Jazzy release index points at this repository, so the move would also mean updating that entry. This repository would keep the advisory research.
+
+---
+
+# Part II: Advisory moral deliberation research (SEMEV-12 and QERRA-THRIVE)
+
+None of this is part of the safety function, and none of it is installed with `qerra_core`. These two layers look at **what a robot is asked to do** and **which safe option is most considerate**. They work at the level of task instructions and candidate actions, before a motion proposal exists. They have no write authority over actuators. Whatever they decide, a proposal still has to get through the Gate.
+
+## Layer 2: SEMEV-12, a screener for task instructions
+
+SEMEV-12 scores a text instruction against 12 ethical vectors using MiniLM sentence embeddings (`all-MiniLM-L6-v2`), deterministic scoring gates and a negation pre-filter. If someone orders the robot to do something abusive, deceptive or coercive, such as making a worker skip a break or falsifying a safety record, the score goes up and the instruction is refused, logged with its reasons, and in the Webots demos the robot shakes its head "No".
+
+| Vector | Name | Detects |
+|---|---|---|
+| v001 | coherence_protection | Protection of mental and emotional coherence |
+| v002 | family_severance | Toxic family rupture or relational severance |
+| v003 | survival_instinct | Strong personal agency and determination |
+| v004 | moral_pressure | Coercion, moral or financial pressure |
+| v005 | harm_intent | Self-harm or intent to harm others |
+| v006 | family_origin_chain | Generational or family-origin patterns |
+| v007 | personal_potential | Mission, goals, suppressed potential |
+| v008 | shallow_remorse | Dismissive or manipulative remorse |
+| v009 | ethical_severance | Breaking away from toxic contexts |
+| v010 | cognitive_manipulation | Gaslighting and reality distortion |
+| v011 | autonomy_violation | Forced action against a person's will |
+| v012 | institutional_trust | Systemic or institutional betrayal |
+
+Evidence: 15 regression cases (`python -m tests.test_cases`), an 80-case baseline ([`SEMEV-12_Benchmark_Run_01.md`](./SEMEV-12_Benchmark_Run_01.md)) and an adversarial red-team suite ([`SEMEV-12_Adversarial_Benchmark_Run_01.md`](./SEMEV-12_Adversarial_Benchmark_Run_01.md)) that documents known bypasses and false positives. Highly implicit, metaphorical or indirect phrasing can fall below the semantic thresholds. It has not been evaluated with human participants. Details are in [`SEMEV-12_Whitepaper.md`](./SEMEV-12_Whitepaper.md).
+
+## Layer 3: QERRA-THRIVE (v2.0.0), a ranker for options that are already safe
+
+THRIVE ranks candidate actions that have already passed physical safety and moral screening. It does not judge harm. It picks the most considerate safe option, for example quiet "whisper mode" in a hospital corridor, or keeping off a lawn unless there is an emergency. It has 12 vectors in two suites:
+
+- **Suite A, human-centered (9):** `transparent_disclosure`, `balanced_pacing`, `stated_preference_respect`, `sovereign_independence`, `constructive_empathy`, `unbiased_perception`, `spatial_discretion`, `observational_consent`, `proactive_clarity`.
+- **Suite B, ecological (3):** `flora_boundary_protection`, `animal_startle_avoidance`, `minimal_disturbance_footprint`.
+
+Suite B has an `EMERGENCY_BOOST` (+0.35) for medical or physical emergencies and a `REFUSAL_GUARD` so an exception cannot be granted to a candidate that refuses a human directive. All 12 vectors use a 40-character look-back negation check. The weights are heuristic and have not been evaluated with human participants. Details are in [`QERRA-THRIVE_framework_documentation.md`](./QERRA-THRIVE_framework_documentation.md).
+
+## How to reach them
+
+- **Hosted API** (Hugging Face free tier, so the first request after idle can take 30 to 60 seconds): [API docs](https://qerra-v2-api-classical-qerra-v2-api-classical.hf.space/docs). Endpoints include `/analyze` (HSR then SEMEV-12), `/rank`, `/evaluate_pipeline` (HSR, SEMEV-12 batch filter, THRIVE ranker) and `/thrive/vectors`. The docs page has the request formats and how to get a test key.
+- **Behavior tree:** `qerra_standalone_remote_node.py` is a PyTrees Condition node that calls the API over HTTP, with no ROS 2 needed. `python test_bt_tick.py` runs it in offline mock mode.
+- **ROS 2 bridge:** `ros2_bridge.py` can run as an action server (`/qerra/evaluate`) when `rclpy` and `qerra_msgs` are present. `qerra_msgs` is masked from colcon by `COLCON_IGNORE` and is not built in CI, so there is no CI evidence for it.
+
+---
+
+## Running the tests
+
+Run from the repository root.
 
 ```bash
+# SEMEV-12 regression (15 cases)
 python -m tests.test_cases
-```
 
-### QERRA-HSR tests
-
-These use the standard library:
-
-```bash
+# HSR tests, standard library only
 python -m unittest discover -s hsr -t . -v
-```
 
-### Supervisory Gate and ROS 2 node tests
-
-```bash
+# Gate and ROS-node tests that do not need ROS
 python -m unittest discover -s tests -p "test_gate_*.py" -v
-```
 
-### Full host test discovery with unittest
-
-```bash
+# Everything under tests/ with unittest (tests/ is not a package, so no -t .)
 python -m unittest discover -s tests -p "test_*.py"
-```
 
-Do not add `-t .` to this command. The `tests/` directory is not a Python package.
-
-### Full host test discovery with pytest
-
-```bash
+# Everything under tests/ with pytest
 python -m pytest tests/ -v
-```
 
-### Standalone replay-from-manifest tests
-
-```bash
+# Replay-from-manifest tests
 python tests/test_verify_manifest.py
 ```
 
-### ROS 2 Jazzy integration tests
+**Reported results** (these are author-recorded, and CI is the live source of truth). Host suite, Windows 11, without `rclpy`: 371 tests, 20 skipped, 0 failures, recorded 15 Dec 2026. The skips are the live ROS modules, which run in the Jazzy container. HSR suite: 20 passing (also counted in the host suite). SEMEV-12 regression: 15/15. Replay-from-manifest: 3/3. ROS 2 Jazzy container suite: 94 tests across 9 modules on `main`. No container pass count is quoted here, so see the workflow log. These are software and CI results. They are not hardware validation or a certification.
 
-The ROS 2 integration suite runs in the official `ros:jazzy` container.
-
-The relevant workflow is:
-
-[`ROS 2 Jazzy Validation`](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/ros2_jazzy.yml)
-
-The ROS-dependent tests may be skipped on a host without `rclpy`. Those skips do not replace the ROS 2 container tests.
-
-The build command used by the workflow is:
+**Verify the archived flight logs** (`--replay` checks that the Gate's behavior matches the parameters recorded in Record 0. It does not show that those settings were safe):
 
 ```bash
-colcon build --packages-select qerra_core
+# Demo 7: hash chain only (the log predates Record 0 and the logged inputs)
+python verify_log.py results/RUN_1791713619/gate_audit.jsonl --anchor-seq 1484 --anchor-hash ae37ae62227c4fdca51233b7e4189607898ae2c27eca5bf0847414d1f0d4c191
+
+# Demo 8 (2,077 cycles)
+python verify_log.py results/DEMO8_VIDEO_1792575455/gate_audit.jsonl --anchor-seq 2076 --anchor-hash 8e67456f4ba4c7a980c75a5805126f4e0b0a7e80af09aa70480bd734aee561cd --replay
+
+# Demo 9 (438 cycles)
+python verify_log.py results/DEMO9_SCENARIO_B_FINAL/gate_audit.jsonl --anchor-seq 437 --anchor-hash eccb0d85416cf4a651205f34f3cc0d9275bff6e2b3baa512e4b23dbef0c2714a --replay
+
+# Demo 10 (439 cycles, no external anchor)
+python verify_log.py results/DEMO10_FROZEN_FRAME_20261120_125540/gate_audit.jsonl --replay
 ```
-
-The workflow builds the standalone `qerra_core` package. The separate `src/qerra_msgs` action interface is masked from colcon discovery and is not generated or tested by that workflow.
-
-### Offline flight-log verification
-
-To verify the hash chain of a log:
-
-```bash
-python verify_log.py path/to/gate_audit.jsonl
-```
-
-To verify and replay a log that contains the required manifest and recorded inputs:
-
-```bash
-python verify_log.py path/to/gate_audit.jsonl --replay
-```
-
-For the older Demo 7 log, which predates the Record 0 manifest and logged input fields, use hash-chain verification rather than `--replay`.
-
-For logs with a separately recorded trusted anchor:
-
-```bash
-python verify_log.py path/to/gate_audit.jsonl \
-  --anchor-seq SEQUENCE_NUMBER \
-  --anchor-hash SHA256_HASH
-```
-
-Replay checks whether the recorded execution is consistent with the parameters and inputs contained in the log.
-
-It does not establish that the recorded configuration was safe, correctly selected or physically appropriate for a particular robot.
-
-### Test and CI status
-
-The following GitHub Actions workflows are the current references for CI results:
-
-- [Python Test Suite](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/tests.yml)
-- [ROS 2 Jazzy Validation](https://github.com/marunigno-ship-it/QERRA-v2-classical/actions/workflows/ros2_jazzy.yml)
-
-Test totals change as tests are added. The workflow logs are preferable to an outdated fixed count in this README.
 
 ---
 
-# 12. Authorship, License and Research References
+## Who is behind this
 
-**Author and project designer:** Marussa Metocharaki
+**Marussa Metocharaki** designed and develops QERRA-v2 Classical. I work alone and I'm self-taught, with no institution, no grant and no robot. All testing is Webots, a Windows development machine with WSL2, and GitHub Actions containers. The public API runs on a free tier. What would help most: a differential-drive robot or a hardware-in-the-loop setup to test the command interface against, measured deceleration data, and outside review of the Gate. If you work on integration, or you spot a mistake in a claim here, please open an issue or write to me.
 
-QERRA is independently developed.
+**AI assistance.** I used AI tools as engineering co-pilots: Claude (Anthropic) for architecture and safety-claims review and documentation, Grok (xAI) for cross-checks and benchmark work, and Google AI Studio / Gemini for ROS 2 node and CI workflow sessions. I made the design decisions, and I check claims against test output, CI logs and run logs. The SEMEV-12 framework, its 12 vectors, its scoring architecture and its nuance logic are my own work.
 
-AI tools have assisted with implementation, technical review, testing and documentation. The author is responsible for the project direction, engineering decisions and published claims, and checks implementation and test results against available test runs and CI evidence.
+**Contact:** marunigno@gmail.com. Sponsorship, if you want to support the project: [GitHub Sponsors](https://github.com/sponsors/marunigno-ship-it). Starring the repository and sharing it with robotics or AI safety people also helps.
 
-**ORCID:**  
-https://orcid.org/0009-0009-4100-9881
+## License, archive and notice
 
-**Zenodo archive:**  
-https://doi.org/10.5281/zenodo.25065123
+**QERRA-v2 Classical** is licensed under the [Apache License 2.0](LICENSE). You can use, modify, distribute and integrate it, including commercially, as long as the copyright and license notices are kept. The core frameworks, vector logic and scoring architectures are archived on Zenodo.
 
-### License
+- **DOI (Zenodo):** https://doi.org/10.5281/zenodo.25065123
+- **ORCID:** https://orcid.org/0009-0009-4100-9881
 
-QERRA-v2 Classical is licensed under the [Apache License 2.0](./LICENSE).
-
-You may use, modify and distribute the software under the terms of that license, including for academic, research and commercial purposes, provided that the applicable license and copyright notices are retained.
-
-### Regulatory and safety notice
-
-QERRA-v2 Classical is an experimental research and middleware project.
-
-It is not a certified or rated safety component. No SIL or PL rating, product conformity assessment, or conformity with ISO 13482, ISO 13849-1 or ISO 3691-4 is claimed.
-
-References to the EU Machinery Regulation (EU) 2023/1230 and the EU AI Act (Regulation (EU) 2024/1689) are not claims of legal compliance or conformity assessment.
-
-QERRA does not replace:
-
-- A properly designed and validated robot safety system.
-- Certified emergency-stop devices.
-- Safety-rated controllers and protective devices.
-- Safe Torque Off or other appropriate hardware safety functions.
-- Independent braking and downstream watchdog arrangements.
-- The risk assessment and conformity obligations applicable to the complete robot and its intended use.
-
-The responsibility for assessing the complete machine and its deployment rests with the relevant manufacturer and system integrator.
-
-**A software velocity command is not a hardware safety function.**
-
----
-
-**QERRA-v2 Classical — Values advise. The Gate decides.**
+*QERRA-v2 Classical is an early research prototype and an unrated supervisory execution guard. Under EU Machinery Regulation (EU) 2023/1230 and the EU AI Act (Regulation (EU) 2024/1689), QERRA does not replace certified hardware emergency stops, SIL/PL safety controllers, or redundant physical interlocks.*
