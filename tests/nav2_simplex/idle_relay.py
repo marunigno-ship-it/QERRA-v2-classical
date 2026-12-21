@@ -1,193 +1,170 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Marussa Metocharaki
-"""Unit and Gate-core co-simulation tests for ZeroLatchRelay (Phase 3b)."""
+"""Dumb zero-latch relay for Phase 3b Nav2 Simplex Supervision (Arm B2).
+
+Pre-registered relay invariants:
+  1. Forwards every incoming Nav2 velocity frame verbatim and immediately.
+  2. Starts filling exact (0.0, 0.0) frames only after observing a genuine
+     exact-zero frame from the Nav2 chain (or at initial startup).
+  3. Stops filling the moment any nonzero (or non-finite) frame arrives, and
+     does not fill again until the next genuine exact-zero frame.
+  4. Never invents a nonzero command and never repeats an old nonzero one.
+  5. Starts in the latched-zero state so the Gate can complete startup dwell.
+"""
 from __future__ import annotations
 
 import math
-import random
-import unittest
-from typing import Optional, Tuple
+import time
+from typing import Any, Optional, Tuple
 
-from gate.gate_config import get_live_gate_params
-from gate.gate_core import (
-    GateInputs,
-    Mode,
-    Proposal,
-    RESET_SOURCE_OPERATOR,
-    Reason,
-    initial_state,
-    step,
-)
-from tests.nav2_simplex.idle_relay import ZeroLatchRelay, is_exact_zero_twist
+try:
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+    from rclpy.node import Node
+    from geometry_msgs.msg import Twist, TwistStamped
 
-ZERO_FRAME: Tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    ROS2_AVAILABLE = True
+    ROS2_IMPORT_ERROR: Optional[str] = None
+except ImportError as exc:
+    rclpy = None
+    ExternalShutdownException = Exception
+    Node = object
+    Twist = None
+    TwistStamped = None
+    ROS2_AVAILABLE = False
+    ROS2_IMPORT_ERROR = repr(exc)
 
 
-class TestZeroLatchRelay(unittest.TestCase):
-    def test_is_exact_zero_twist(self) -> None:
-        self.assertTrue(is_exact_zero_twist(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.assertTrue(is_exact_zero_twist(0, -0.0, 0, 0, 0, 0.0))
-        self.assertFalse(is_exact_zero_twist(1e-6, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.assertFalse(is_exact_zero_twist(0.0, 0.0, 0.0, 0.0, 0.0, -0.05))
-        self.assertFalse(is_exact_zero_twist(0.0, 0.01, 0.0, 0.0, 0.0, 0.0))
-        self.assertFalse(is_exact_zero_twist(math.nan, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.assertFalse(is_exact_zero_twist(math.inf, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.assertFalse(is_exact_zero_twist(False, 0.0, 0.0, 0.0, 0.0, 0.0))
+def _is_finite_real(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
-    def test_invalid_fill_period_rejected(self) -> None:
-        for bad in (0, -1, True, 30.0, "30"):
-            with self.assertRaises(ValueError):
-                ZeroLatchRelay(fill_period_ns=bad)  # type: ignore[arg-type]
 
-    def test_startup_begins_in_zero_state_and_fills(self) -> None:
-        relay = ZeroLatchRelay(fill_period_ns=30_000_000)
-        self.assertTrue(relay.latched_zero)
-        self.assertTrue(relay.on_timer(0))
-        self.assertFalse(relay.on_timer(20_000_000))
-        self.assertTrue(relay.on_timer(30_000_000))
-        self.assertEqual(relay.zeros_filled, 2)
+def is_exact_zero_twist(
+    lin_x: Any,
+    lin_y: Any,
+    lin_z: Any,
+    ang_x: Any,
+    ang_y: Any,
+    ang_z: Any,
+) -> bool:
+    """True only when all 6 twist components are finite real numbers equal to 0.0."""
+    vals = (lin_x, lin_y, lin_z, ang_x, ang_y, ang_z)
+    return all(_is_finite_real(v) and float(v) == 0.0 for v in vals)
 
-    def test_nonzero_cancels_fill_until_genuine_zero(self) -> None:
-        relay = ZeroLatchRelay(fill_period_ns=30_000_000)
-        self.assertTrue(relay.on_timer(0))
 
-        self.assertTrue(relay.on_input(10_000_000, 0.20, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.assertFalse(relay.latched_zero)
-        for t in (40_000_000, 100_000_000, 500_000_000):
-            self.assertFalse(relay.on_timer(t))
+class ZeroLatchRelay:
+    """Pure-Python state machine implementing the dumb zero-latch relay rules."""
 
-        self.assertTrue(relay.on_input(510_000_000, math.nan, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.assertFalse(relay.latched_zero)
-        self.assertFalse(relay.on_timer(600_000_000))
+    def __init__(self, fill_period_ns: int = 30_000_000) -> None:
+        if not isinstance(fill_period_ns, int) or isinstance(fill_period_ns, bool) or fill_period_ns <= 0:
+            raise ValueError(f"fill_period_ns must be a positive int, got {fill_period_ns!r}")
+        self.fill_period_ns = fill_period_ns
+        self.latched_zero: bool = True
+        self.last_pub_ns: Optional[int] = None
+        self.frames_in: int = 0
+        self.frames_forwarded: int = 0
+        self.zeros_filled: int = 0
 
-        self.assertTrue(relay.on_input(610_000_000, *ZERO_FRAME))
-        self.assertTrue(relay.latched_zero)
-        self.assertFalse(relay.on_timer(620_000_000))
-        self.assertTrue(relay.on_timer(640_000_000))
+    def on_input(
+        self,
+        now_ns: int,
+        lin_x: Any,
+        lin_y: Any,
+        lin_z: Any,
+        ang_x: Any,
+        ang_y: Any,
+        ang_z: Any,
+    ) -> bool:
+        """Process an incoming Nav2 frame. Always returns True (forward verbatim immediately)."""
+        self.frames_in += 1
+        self.frames_forwarded += 1
+        self.last_pub_ns = now_ns
+        self.latched_zero = is_exact_zero_twist(lin_x, lin_y, lin_z, ang_x, ang_y, ang_z)
+        return True
 
-    def test_backward_clock_does_not_fill(self) -> None:
-        relay = ZeroLatchRelay(fill_period_ns=30_000_000)
-        self.assertTrue(relay.on_timer(100_000_000))
-        self.assertFalse(relay.on_timer(90_000_000))
+    def on_timer(self, now_ns: int) -> bool:
+        """Return True when an exact-zero fill frame must be emitted to keep idle liveness."""
+        if not self.latched_zero:
+            return False
+        if self.last_pub_ns is not None:
+            elapsed = now_ns - self.last_pub_ns
+            if elapsed < 0 or elapsed < self.fill_period_ns:
+                return False
+        self.last_pub_ns = now_ns
+        self.zeros_filled += 1
+        return True
 
-    def test_randomized_frame_sequences_preserve_invariants(self) -> None:
-        rng = random.Random(20261218)
-        for _trial in range(500):
-            relay = ZeroLatchRelay(fill_period_ns=30_000_000)
-            now_ns = 0
-            last_input_was_exact_zero = True
-            prev_forwarded = relay.frames_forwarded
-            prev_filled = relay.zeros_filled
 
-            for _step in range(40):
-                now_ns += rng.randint(5_000_000, 50_000_000)
-                if rng.random() < 0.45:
-                    choice = rng.random()
-                    if choice < 0.35:
-                        frame = ZERO_FRAME
-                    elif choice < 0.85:
-                        frame = (
-                            round(rng.uniform(-0.3, 0.3), 4),
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            round(rng.uniform(-1.0, 1.0), 4),
-                        )
-                    else:
-                        frame = (math.nan, 0.0, 0.0, 0.0, 0.0, 0.0)
-                    self.assertTrue(relay.on_input(now_ns, *frame))
-                    self.assertEqual(relay.frames_forwarded, prev_forwarded + 1)
-                    prev_forwarded = relay.frames_forwarded
-                    last_input_was_exact_zero = is_exact_zero_twist(*frame)
-                    self.assertEqual(relay.latched_zero, last_input_was_exact_zero)
-                else:
-                    emitted = relay.on_timer(now_ns)
-                    if emitted:
-                        self.assertTrue(
-                            last_input_was_exact_zero,
-                            "Relay filled a zero while last real input was nonzero/invalid!",
-                        )
-                        self.assertEqual(relay.zeros_filled, prev_filled + 1)
-                        prev_filled = relay.zeros_filled
-                    else:
-                        self.assertEqual(relay.zeros_filled, prev_filled)
+if ROS2_AVAILABLE:
 
-    def test_gate_core_cosim_idle_safe_and_mid_motion_freeze_trips(self) -> None:
-        params = get_live_gate_params(lidar_n_expected=10, t_react_us=96_000)
-        state = initial_state()
-        relay = ZeroLatchRelay(fill_period_ns=30_000_000)
-        ranges = [3.0] * 10
-        seq = 0
-        t_us = 0
+    class Nav2IdleRelayNode(Node):
+        """ROS 2 wrapper for ZeroLatchRelay bridging Nav2 cmd_vel into QerraGateNode."""
 
-        def tick(incoming_lr: Optional[Tuple[int, int]], reset_src: Optional[str] = None):
-            nonlocal state, seq, t_us
-            t_us += 32_000
-            now_ns = t_us * 1_000
-            prop = None
-            if incoming_lr is not None:
-                l_urad, r_urad = incoming_lr
-                lin_x = (l_urad + r_urad) / 2_000_000.0
-                ang_z = (r_urad - l_urad) / 1_000_000.0
-                relay.on_input(now_ns, lin_x, 0.0, 0.0, 0.0, 0.0, ang_z)
-                seq += 1
-                prop = Proposal(seq=seq, sim_stamp_us=t_us, left_urad_s=l_urad, right_urad_s=r_urad, session_id=1)
-            elif relay.on_timer(now_ns):
-                seq += 1
-                prop = Proposal(seq=seq, sim_stamp_us=t_us, left_urad_s=0, right_urad_s=0, session_id=1)
+        def __init__(self) -> None:
+            super().__init__("nav2_idle_relay")
+            self.declare_parameter("msg_type", "twist_stamped")
+            self.declare_parameter("timer_period_ms", 32.0)
+            self.declare_parameter("fill_period_ms", 30.0)
 
-            res = step(
-                state,
-                params,
-                GateInputs(
-                    sim_time_us=t_us,
-                    proposal=prop,
-                    ranges_m=ranges,
-                    lidar_stamp_us=t_us,
-                    raw_valid_points=10,
-                    reset_source=reset_src,
-                ),
+            self._msg_type = str(self.get_parameter("msg_type").value).strip().lower()
+            if self._msg_type not in ("twist", "twist_stamped"):
+                raise ValueError(f"Invalid msg_type: {self._msg_type!r}")
+
+            timer_ms = float(self.get_parameter("timer_period_ms").value)
+            fill_ms = float(self.get_parameter("fill_period_ms").value)
+            if timer_ms <= 0.0 or fill_ms <= 0.0:
+                raise ValueError("timer_period_ms and fill_period_ms must be positive")
+
+            self._relay = ZeroLatchRelay(fill_period_ns=int(round(fill_ms * 1_000_000)))
+            msg_cls = TwistStamped if self._msg_type == "twist_stamped" else Twist
+
+            self._sub = self.create_subscription(msg_cls, "/cmd_vel_in", self._on_cmd, 10)
+            self._pub = self.create_publisher(msg_cls, "/cmd_vel_out", 10)
+            self._timer = self.create_timer(timer_ms / 1000.0, self._on_timer)
+
+        def _on_cmd(self, msg: Any) -> None:
+            now_ns = time.monotonic_ns()
+            tw = msg.twist if self._msg_type == "twist_stamped" else msg
+            forward = self._relay.on_input(
+                now_ns,
+                tw.linear.x,
+                tw.linear.y,
+                tw.linear.z,
+                tw.angular.x,
+                tw.angular.y,
+                tw.angular.z,
             )
-            state = res.state
-            return res
+            if forward:
+                self._pub.publish(msg)
 
-        for _ in range(50):
-            tick(None)
-            if state.mode == Mode.AWAITING_RESET:
-                break
-        self.assertEqual(state.mode, Mode.AWAITING_RESET)
-        tick(None, reset_src=RESET_SOURCE_OPERATOR)
-        self.assertEqual(state.mode, Mode.RUN)
+        def _on_timer(self) -> None:
+            now_ns = time.monotonic_ns()
+            if not self._relay.on_timer(now_ns):
+                return
+            if self._msg_type == "twist_stamped":
+                msg = TwistStamped()
+                msg.header.stamp = self.get_clock().now().to_msg()
+                msg.header.frame_id = ""
+                # linear and angular default to 0.0
+            else:
+                msg = Twist()
+            self._pub.publish(msg)
 
-        for _ in range(10):
-            res = tick((2_000_000, 2_000_000))
-            self.assertEqual(res.state.mode, Mode.RUN)
-            self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (2_000_000, 2_000_000))
 
-        res = tick((0, 0))
-        self.assertEqual(res.state.mode, Mode.RUN)
-        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
-
-        for _ in range(94):
-            res = tick(None)
-            self.assertEqual(res.state.mode, Mode.RUN)
-            self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
-
-        res = tick((2_000_000, 2_000_000))
-        self.assertEqual(res.state.mode, Mode.RUN)
-
-        tripped = None
-        for _ in range(10):
-            res = tick(None)
-            if res.state.mode == Mode.TRIPPED:
-                tripped = res
-                break
-        self.assertIsNotNone(tripped)
-        assert tripped is not None
-        self.assertEqual(tripped.reason, Reason.TRIP_PROPOSER_STALE)
-        self.assertEqual((tripped.cmd_left_urad_s, tripped.cmd_right_urad_s), (0, 0))
+def main(args=None) -> None:
+    if not ROS2_AVAILABLE:
+        raise RuntimeError(f"rclpy unavailable: {ROS2_IMPORT_ERROR}")
+    rclpy.init(args=args)
+    node = Nav2IdleRelayNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()
