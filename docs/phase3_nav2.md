@@ -1,11 +1,13 @@
 # Phase 3: Runtime supervision of Nav2 (ROS 2 Jazzy, mock hardware)
 
 **Status:** experimentally frozen, 21 December 2026.
-**Code baseline:** package `qerra_core` 2.6.0, Gate Core v0.6, node v0.4.0. `gate/*` and `ros2/qerra_gate_node.py` are unmodified.
+**Doc updated:** 2026-12-24 (wording clarifications and apt release note only; no new runs).
+**Code baseline:** package `qerra_core` 2.6.0, Gate Core v0.6, node v0.4.0. `gate/*` and `ros2/qerra_gate_node.py` were not modified during Phase 3.
+**Apt package vs `main`:** the official Jazzy apt package `ros-jazzy-qerra-core` `2.6.0-1` (`2.6.0-1noble.20261212.153205`, released in `jazzy/2026-12-22`) ships tag `v2.6.0` (`02d0ee2`, 2026-12-10), not `main` (`0df064f`). Five commits on `main` after that tag (13 to 15 Dec) added `TRIP_TICK_OVERRUN`, the default 180 ms `max_run_tick_gap_us`, the `max_run_tick_gap_ms` parameter with its telemetry and launch argument, and the stale-nonzero-command guard (`b865161`). They did not change the version numbers (`2.6.0` / `0.6` / `0.4.0`). All Phase 3 results come from `main` (`0df064f`). I smoke-tested apt `2.6.0-1` on 22 Dec in a clean WSL2 shell (`AMENT_PREFIX_PATH=/opt/ros/jazzy`, `hsr_source:=none hsr_required:=false`). It launched `qerra_gate_node` and returned `TRIP_SENSOR_INVALID` (`"d_stop_mm":300`).
 **Evidence bundle:** `results/phase3b_evidence_bundle.zip` (9 run directories plus `host_probe/`, 1,199 files, 7.89 MB).
 **Bundle SHA-256:** `a1049890670e5c47a07a360a863e4d6833ff71fc70c0f50d6e43364ae26a9e41`
 
-> **Scope.** Everything here comes from mock hardware (`ros2_control` `mock_components/GenericSystem` with `diff_drive_controller`) on one WSL2 Ubuntu 24.04 machine (kernel 6.6.114.1-microsoft-standard-WSL2, 8 processors, Python 3.12.3), one Nav2 build (1.3.14-1noble), one controller plugin (`RegulatedPurePursuitController`) and one scenario set. Each cell has between 1 and 6 valid trials. No real robot was used. I do not claim ISO, SIL/PL, EU Machinery Regulation or EU AI Act compliance. A 0.0 m/s command is a software setpoint, not a hardware emergency stop.
+> **Scope.** Everything here comes from mock hardware (`ros2_control` `mock_components/GenericSystem` with `diff_drive_controller`) on one WSL2 Ubuntu 24.04.5 LTS machine (kernel 6.6.114.1-microsoft-standard-WSL2, 8 processors, Python 3.12.3), one Nav2 build (1.3.14-1noble; `ros-jazzy-nav2-controller 1.3.14-1noble.20261109.090518`, `ros-jazzy-diff-drive-controller 4.43.1-1noble.20261105.141205`, read on the machine on 22 Dec), one controller plugin (`RegulatedPurePursuitController`) and one scenario set. Each cell has between 1 and 6 valid trials. No real robot was used. I do not claim ISO, SIL/PL, EU Machinery Regulation or EU AI Act compliance. A 0.0 m/s command is a software setpoint, not a hardware emergency stop.
 
 ## Result in short
 
@@ -32,7 +34,7 @@ Nav2 output goes through the same chain in every arm: `controller_server` and `b
 
 Gate settings in every Gate trial: `standstill_required=True`, `hsr_source="none"`, `hsr_required=False`, `lidar_stale_ms=96.0`, `t_react_ms=96.0`, `t_watch_us=150000`, `max_run_tick_gap_ms=-1.0` (180 ms), flight log on.
 
-**The idle relay** (`tests/nav2_simplex/idle_relay.py`) is test infrastructure, not a safety component, and it is not shipped in `qerra_core`. It forwards every frame unchanged. It fills in an exact zero command every 30 ms only while the last frame it saw was an exact zero, and it never creates a nonzero command.
+**The idle relay** (`tests/nav2_simplex/idle_relay.py`) is test infrastructure, not a safety component, and it is not shipped in `qerra_core`. It forwards every incoming frame immediately and verbatim, including nonzero and non-finite frames. It starts latched to zero at boot (`self.latched_zero = True`), so it emits exact zeros from startup, before any Nav2 frame arrives. It checks every 32.0 ms and fills in a zero after 30.0 ms without a frame (these are the defaults, and `nav2_sandbox.py` does not override them). It keeps filling after any genuine exact-zero frame (all six twist fields finite `0.0`) and stops filling immediately on any nonzero or non-finite frame. It never invents or repeats a nonzero command.
 
 **Scan and footprint.** The scan is a noiseless analytic raycast: 8.0 m, 682 beams, 240 degrees, 50 Hz. The URDF `base_link` has no geometry, so no body size exists in the model. I report front clearance against 0.27 m (base half-width) and 0.32 m (the Gate's lateral half-width, also the costmap radius). "Overlaps the assumed 0.32 m footprint" means the measured front clearance went below zero against that assumed size. It does not mean a physical hit.
 
@@ -99,9 +101,15 @@ What I take from this:
 | | B2 | 4 | Gate tripped `TRIP_PROPOSER_STALE` at 140.9 to 208.5 ms. 0 nonzero commands and 0 `RUN` frames after `SIGCONT`. |
 | Idle kill (F3c) and idle freeze (F3d) | B2 | 3 and 4 | Stayed in `RUN` with 0 nonzero commands. These are expected nulls. |
 
+**Where the F3 timings start.** `gate_trip_ms` in `F3a` (146.0 to 192.0 ms) and `F3b` (140.9 to 208.5 ms) is measured from `t_kill` or `t_stop`, the moment of the signal call. It is not measured from the last frame received, which is why the low end is under 150 ms. By contrast, the `F1` Arm B1 figure (159.3 to 179.8 ms) is measured from the last Nav2 frame.
+
+**What the `F3b` Arm B2 checks covered.** `post_sigcont_nonzero_cmds` checked linear `x` only (`abs(vx) > 1e-6`) and started at `t_cont + 0.1 s`. It did not check `angular.z` or the first 100 ms. `post_sigcont_run_frames` checked from `t_cont` onward, with no delay.
+
 In the kill test the Gate was not faster than the controller. The controller's 0.2 s command timeout already stops the base. The Gate adds a latch and a log. In the freeze test the difference is the latch: the direct arm resumed on its own, and the Gate waited for a reset.
 
 I did not test whether `diff_drive_controller` would have ignored the stale header stamp. The `/odom` result in `run_04` suggests it did not, but that is one run.
+
+**What `run_04` saved for `F3b` Arm A.** `verdict.json` kept only the stamp age of the first nonzero command after `SIGCONT` (2030.96 ms, `vx` 0.075, 49 nonzero commands in total, max `vx` 0.2). No per-frame trace CSV was saved for Arm A. The Jazzy `diff_drive_controller` source checks `time - command_msg_.header.stamp` (`ros-controls/ros2_controllers` issues #2619 and #2810). So whether later frames carried fresh stamps was not captured in `run_04`.
 
 ### Recovery cost (F4)
 
@@ -219,7 +227,7 @@ python3 -m tests.nav2_simplex.run_phase3b --out-dir phase3b_out --run-id my_run 
 
 - Why Arm B2 `max_x` in F2a spread more than Arm A (1.1202 to 1.1843 m against 1.1129 to 1.1224 m).
 - The cause of the stalls listed in section 4.
-- Whether `diff_drive_controller` ignores a stale header stamp (one `/odom` result so far).
-- A log write that does not depend on a per-tick `fsync`. This needs a design decision, and I have not changed any core file.
-- The Python 3.10 check.
+- Whether `diff_drive_controller` ignores a stale header stamp (one `/odom` result so far). The stamps of later frames in `run_04` Arm A cannot be checked from the saved files, because no per-frame CSV was saved.
+- A log write that does not depend on a per-tick `fsync`. Per-tick `os.fsync()` stays unchanged for now (decision pending). This needs a design decision, and I have not changed any core file.
+- The Python 3.10 check. It is optional, and I would only run it if I claim Python 3.10 support (same as in `README.md`).
 - Numbers from a real differential-drive robot or a hardware-in-the-loop setup.
