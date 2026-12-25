@@ -22,7 +22,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from gate.gate_config import get_live_gate_params
 from gate.gate_core import GATE_CORE_VERSION, GateParams, initial_state, step
@@ -32,6 +32,31 @@ from gate.gate_log import (
     reconstruct_inputs,
     serialize_canonical,
 )
+
+_CLAMP_CAUSE_MIN_VERSION = (0, 7)
+
+
+def _clamp_cause_required(version_val: Any) -> bool:
+    """
+    Returns True if clamp_cause must be present in a logged record.
+    Only valid dotted ASCII numeric versions strictly below (0, 7) (with at least
+    major.minor parts, e.g. '0.2'..'0.6') are treated as legacy.
+    Missing or unparseable versions are treated strictly (returns True).
+    """
+    if not isinstance(version_val, str):
+        return True
+    text = version_val.strip()
+    if not text:
+        return True
+    parts = text.split(".")
+    if len(parts) < 2:
+        return True
+    parsed = []
+    for p in parts:
+        if not p or not p.isascii() or not p.isdigit():
+            return True
+        parsed.append(int(p))
+    return tuple(parsed) >= _CLAMP_CAUSE_MIN_VERSION
 
 
 @dataclass
@@ -272,7 +297,8 @@ def verify_log_file(
 def replay_log_file(filepath: str, params: GateParams) -> Tuple[bool, int, str]:
     """
     Replays a JSONL audit log file tick-by-tick through pure gate_core.step().
-    Verifies that every recorded command, reason, state, and event list matches
+    Verifies that every recorded command, reason, state, event list, and clamp_cause
+    (mandatory for gate_version >= 0.7 or missing/unparseable version) matches
     the recomputed pure core output exactly.
     Returns (success, records_replayed, error_message).
     """
@@ -286,12 +312,20 @@ def replay_log_file(filepath: str, params: GateParams) -> Tuple[bool, int, str]:
         return False, 0, "Log file is empty"
 
     state = initial_state()
+    manifest_gate_version: Any = None
 
     for idx, line in enumerate(lines):
         try:
             record = json.loads(line)
         except Exception as e:
             return False, idx, f"Line {idx}: JSON parse error: {e}"
+
+        if idx == 0 and isinstance(record.get("manifest"), dict):
+            m = record["manifest"]
+            if "gate_version" in m and m["gate_version"] is not None:
+                manifest_gate_version = m["gate_version"]
+            elif "gate_core_version" in m and m["gate_core_version"] is not None:
+                manifest_gate_version = m["gate_core_version"]
 
         try:
             inp = reconstruct_inputs(record)
@@ -326,6 +360,26 @@ def replay_log_file(filepath: str, params: GateParams) -> Tuple[bool, int, str]:
             return False, idx, (
                 f"Line {idx}: Events mismatch! "
                 f"Recorded {record['events']} != Recomputed {list(res.events)}"
+            )
+
+        expected_clamp_cause = res.record.get("clamp_cause")
+        rec_gate_version = (
+            record["gate_version"]
+            if "gate_version" in record and record["gate_version"] is not None
+            else manifest_gate_version
+        )
+        if "clamp_cause" in record:
+            if record["clamp_cause"] != expected_clamp_cause:
+                return False, idx, (
+                    f"Line {idx}: clamp_cause mismatch! "
+                    f"Recorded {record['clamp_cause']!r} != Recomputed {expected_clamp_cause!r}"
+                )
+        elif _clamp_cause_required(rec_gate_version) or (
+            manifest_gate_version is not None and _clamp_cause_required(manifest_gate_version)
+        ):
+            return False, idx, (
+                f"Line {idx}: Missing required 'clamp_cause' field "
+                f"(gate_version={rec_gate_version!r}, manifest_gate_version={manifest_gate_version!r})"
             )
 
     return True, len(lines), ""
