@@ -559,6 +559,84 @@ class TestF5RecorderDefects(unittest.TestCase):
         self.assertTrue(res.is_valid)
 
 
+class TestClampCauseLogging(unittest.TestCase):
+    """Choice B (gate_core v0.7): clamp_cause written when present, omitted when absent, hashed."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.log_path = os.path.join(self.temp_dir.name, "clamp_cause_audit.jsonl")
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _base_record(self, sim_time_us: int) -> dict:
+        return {
+            "sim_time_us": sim_time_us,
+            "state": "RUN",
+            "reason": "PASS",
+            "events": ["CLAMPED"],
+            "proposal_seq": 1,
+            "proposal_age_us": 10_000,
+            "lidar_valid": True,
+            "lidar_min_mm": 2500,
+            "d_stop_mm": 350,
+            "obstacle_breach": False,
+            "hsr_status": None,
+            "hsr_age_us": None,
+            "cmd_left_urad_s": 0,
+            "cmd_right_urad_s": 0,
+        }
+
+    def test_clamp_cause_written_when_present_including_none(self):
+        with GateLogger(self.log_path, run_id="RUN_CLAMP_PRESENT", gate_version="0.7") as logger:
+            rec0 = self._base_record(1_000_000)
+            rec0["clamp_cause"] = "ar2_reverse"
+            logger.append(rec0, wall_ns=1000)
+
+            rec1 = self._base_record(1_032_000)
+            rec1["events"] = []
+            rec1["clamp_cause"] = None
+            logger.append(rec1, wall_ns=2000)
+
+        with open(self.log_path, "r", encoding="utf-8") as f:
+            lines = [json.loads(line) for line in f]
+
+        self.assertIn("clamp_cause", lines[0])
+        self.assertEqual(lines[0]["clamp_cause"], "ar2_reverse")
+        self.assertIn("clamp_cause", lines[1])
+        self.assertIsNone(lines[1]["clamp_cause"])
+        self.assertTrue(verify_log_file(self.log_path).is_valid)
+
+    def test_clamp_cause_omitted_when_absent_in_step_record(self):
+        with GateLogger(self.log_path, run_id="RUN_CLAMP_ABSENT", gate_version="0.6") as logger:
+            logger.append(self._base_record(1_000_000), wall_ns=1000)
+
+        with open(self.log_path, "r", encoding="utf-8") as f:
+            rec0 = json.loads(f.readline())
+
+        self.assertNotIn("clamp_cause", rec0)
+        self.assertTrue(verify_log_file(self.log_path).is_valid)
+
+    def test_clamp_cause_is_covered_by_hash_chain(self):
+        with GateLogger(self.log_path, run_id="RUN_CLAMP_HASH", gate_version="0.7") as logger:
+            rec = self._base_record(1_000_000)
+            rec["clamp_cause"] = "ar2_reverse"
+            logger.append(rec, wall_ns=1000)
+
+        with open(self.log_path, "rb") as f:
+            raw = f.read()
+
+        mutated = raw.replace(b'"ar2_reverse"', b'"w_max_speed"', 1)
+        self.assertNotEqual(mutated, raw)
+
+        with open(self.log_path, "wb") as f:
+            f.write(mutated)
+
+        res = verify_log_file(self.log_path)
+        self.assertFalse(res.is_valid)
+        self.assertIn("Tampering detected", res.error_message)
+
+
 class TestFlightLogRestartSafety(unittest.TestCase):
     """Prevents appending seq=0 onto an existing non-empty flight log on restart."""
 
