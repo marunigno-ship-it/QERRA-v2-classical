@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Marussa Metocharaki
 """QERRA ROS 2 supervisory gate node.
 
-Provides standard ROS 2 node wrapping around the deterministic gate_core.py v0.6
+Provides standard ROS 2 node wrapping around the deterministic gate_core.py v0.7
 engine, alongside pure-Python kinematic, lidar, and HSR reflex translators that
 execute independently on hosts without ROS 2 installed.
 """
@@ -33,7 +33,7 @@ from gate.gate_link import DEFAULT_STATE_PORT, create_state_sender, send_state
 from gate.gate_log import GateLogger, capture_harness_manifest, resolve_unique_log_path
 from ros2.hsr_receiver import HsrReceiver
 
-NODE_VERSION = "0.4.0"
+NODE_VERSION = "0.5.0"
 
 # Command velocity message interface types ('twist' or 'twist_stamped')
 DEFAULT_CMD_VEL_IN_TYPE: str = "twist"
@@ -99,11 +99,26 @@ except ImportError as exc:
 
 
 # ----------------------------------------------------------------------------
-# Pure Kinematic Translators (Zero ROS 2 Dependencies)
+# Pure Kinematic Translators & Guards (Zero ROS 2 Dependencies)
 # ----------------------------------------------------------------------------
 def _is_real_number(x: Any) -> bool:
     """Predicate: true for finite int/float, strictly rejecting bool."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def should_skip_stale_run_state(
+    mode: Mode,
+    elapsed_us: int,
+    gap_limit_us: int,
+) -> bool:
+    """
+    Pure predicate: returns True when a /gate/state frame must be skipped
+    after a mid-tick stall or clock regression.
+
+    Skips ONLY Mode.RUN frames (which claim motion may proceed). Late
+    TRIPPED and AWAITING_RESET frames remain true and continue publishing.
+    """
+    return mode == Mode.RUN and (elapsed_us < 0 or elapsed_us > gap_limit_us)
 
 
 def validate_cmd_vel_types(
@@ -470,6 +485,7 @@ def format_gate_state_json(
         mode_str = "FAULT"
         reason_str = f"NODE_FAULT_LATCHED: {fault_reason}"
         events_list = []
+        clamp_cause_val = None
         left_urad = 0
         right_urad = 0
         meas_left_urad = None
@@ -479,6 +495,7 @@ def format_gate_state_json(
         mode_str = "TRIPPED"
         reason_str = Reason.TRIP_LOG_FAILURE
         events_list = []
+        clamp_cause_val = None
         left_urad = 0
         right_urad = 0
         meas_left_urad = None
@@ -489,6 +506,7 @@ def format_gate_state_json(
         reason_str = result_record.get("reason")
         events_raw = result_record.get("events", [])
         events_list = list(events_raw) if isinstance(events_raw, (list, tuple)) else []
+        clamp_cause_val = result_record.get("clamp_cause")
         left_urad = result_record.get("cmd_left_urad_s")
         right_urad = result_record.get("cmd_right_urad_s")
         inputs_rec = result_record.get("inputs", {}) if isinstance(result_record.get("inputs"), dict) else {}
@@ -507,6 +525,7 @@ def format_gate_state_json(
         "mode": mode_str,
         "reason": reason_str,
         "events": events_list,
+        "clamp_cause": clamp_cause_val,
         "d_stop_mm": result_record.get("d_stop_mm"),
         "lidar_min_mm": result_record.get("lidar_min_mm"),
         "t_react_us": t_react_us,
@@ -1066,7 +1085,19 @@ if ROS2_AVAILABLE:
                     fault_latched=False,
                     fault_reason=None,
                 )
-                self._pub_state.publish(state_msg)
+
+                # Re-measure elapsed time just before publishing /gate/state so a freeze
+                # between command publish and state publish does not emit a stale RUN frame.
+                # Only Mode.RUN frames are skipped; late TRIPPED/AWAITING_RESET still publish.
+                state_elapsed_us = self._get_ros_time_us() - now_us
+                effective_mode = Mode.TRIPPED if self._log_write_failed else self._state.mode
+                if should_skip_stale_run_state(effective_mode, state_elapsed_us, gap_limit_us):
+                    self.get_logger().warn(
+                        f"Skipped stale RUN state publish after mid-tick stall "
+                        f"({state_elapsed_us} us > {gap_limit_us} us)."
+                    )
+                else:
+                    self._pub_state.publish(state_msg)
 
             except Exception as exc:
                 if not rclpy.ok():
