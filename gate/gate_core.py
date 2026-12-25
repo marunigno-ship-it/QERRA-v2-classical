@@ -28,11 +28,15 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional, Sequence, Tuple
 
-GATE_CORE_VERSION = "0.6"
+GATE_CORE_VERSION = "0.7"
 
 # Reset sources. Only the exact string "operator" is ever accepted (AR-4).
 RESET_SOURCE_OPERATOR = "operator"
 RESET_SOURCE_PROPOSER = "proposer"
+
+# Clamp causes (Choice B: accompanies Event.CLAMPED; None whenever CLAMPED is not emitted).
+CLAMP_CAUSE_AR2_REVERSE = "ar2_reverse"
+CLAMP_CAUSE_W_MAX_SPEED = "w_max_speed"
 
 # Sanity bound for proposal wheel speeds before clamping (urad/s).
 _WHEEL_SANITY_LIMIT = 10 ** 12
@@ -351,7 +355,7 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
             proposal_inhibited=False,
         )
         record = _record(now, new_state.mode, Reason.TRIP_CLOCK_ANOMALY, (), None, None,
-                         False, None, None, False, (0, 0), inp=inp)
+                         False, None, None, False, (0, 0), inp=inp, clamp_cause=None)
         return StepResult(new_state, 0, 0, Reason.TRIP_CLOCK_ANOMALY, (), record)
 
     events = []
@@ -384,12 +388,19 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
             proposal_inhibited = False
 
     # 2. clamp the newest accepted proposal into the envelope (AR-2, R-05)
+    candidate_clamp_cause: Optional[str] = None
     if proposal_inhibited:
         clamped = (0, 0)
     elif held is not None and (held.left_urad_s < params.w_min_urad_s or held.right_urad_s < params.w_min_urad_s):
         clamped = (0, 0)
+        candidate_clamp_cause = CLAMP_CAUSE_AR2_REVERSE
+    elif held is not None:
+        clamped = clamp_to_envelope(params, held.left_urad_s, held.right_urad_s)
+        if clamped != (held.left_urad_s, held.right_urad_s):
+            # Covers proportional scaling above w_max and scaling-induced zeroing if w_min > 0 (D4).
+            candidate_clamp_cause = CLAMP_CAUSE_W_MAX_SPEED
     else:
-        clamped = clamp_to_envelope(params, held.left_urad_s, held.right_urad_s) if held else (0, 0)
+        clamped = (0, 0)
 
     # 3. speed bound and stop distance (F4 reaction-time inclusion, measured-velocity envelope)
     v_cmd_mmps = max(
@@ -474,6 +485,7 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
     mode = state.mode
     clear_since = state.clear_since_us
     cmd = (0, 0)
+    clamp_cause: Optional[str] = None
 
     standstill_ok = is_at_standstill(params, inp.meas_left_urad_s, inp.meas_right_urad_s)
 
@@ -487,6 +499,7 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
             and clamped != (held.left_urad_s, held.right_urad_s)
         ):
             events.append(Event.CLAMPED)
+            clamp_cause = candidate_clamp_cause
     else:
         if mode == Mode.TRIPPED:
             # Standstill gate: dwell strictly requires confirmed physical standstill
@@ -532,16 +545,32 @@ def step(state: GateState, params: GateParams, inp: GateInputs) -> StepResult:
         proposal_inhibited=proposal_inhibited,
     )
     record = _record(now, mode, reason, tuple(events), held, age_us, lidar_ok, min_mm,
-                     stop_mm, hazard, cmd, inp=inp, hsr_age_us=hsr_age_us)
+                     stop_mm, hazard, cmd, inp=inp, hsr_age_us=hsr_age_us, clamp_cause=clamp_cause)
     return StepResult(new_state, cmd[0], cmd[1], reason, tuple(events), record)
 
 
-def _record(now, mode, reason, events, held, age_us, lidar_ok, min_mm, stop_mm, hazard, cmd, inp: Optional[GateInputs] = None, hsr_age_us: Optional[int] = None) -> dict:
+def _record(
+    now,
+    mode,
+    reason,
+    events,
+    held,
+    age_us,
+    lidar_ok,
+    min_mm,
+    stop_mm,
+    hazard,
+    cmd,
+    inp: Optional[GateInputs] = None,
+    hsr_age_us: Optional[int] = None,
+    clamp_cause: Optional[str] = None,
+) -> dict:
     rec = {
         "sim_time_us": now,
         "state": mode.value,
         "reason": reason,
         "events": list(events),
+        "clamp_cause": clamp_cause,
         "proposal_seq": None if held is None else held.seq,
         "proposal_age_us": age_us,
         "lidar_valid": lidar_ok,
