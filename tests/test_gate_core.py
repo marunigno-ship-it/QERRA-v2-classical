@@ -23,6 +23,8 @@ import unittest
 
 import gate.gate_core as gate_core_mod
 from gate.gate_core import (
+    CLAMP_CAUSE_AR2_REVERSE,
+    CLAMP_CAUSE_W_MAX_SPEED,
     Event, GateInputs, GateParams, GateState, Mode, Proposal, Reason,
     RESET_SOURCE_OPERATOR, RESET_SOURCE_PROPOSER,
     clamp_to_envelope, d_stop_mm, initial_state, step, wheel_to_mmps,
@@ -446,6 +448,150 @@ class TestT08Envelope(unittest.TestCase):
                 res = h.tick(proposal=b)
                 self.assertIn(Event.MSG_REJECTED_INVALID, res.events)
                 self.assertEqual(res.state.held, before)
+
+
+# ----------------------------------------------------------------------------
+class TestClampCause(unittest.TestCase):
+    """Choice B (gate_core v0.7): clamp_cause accompanies Event.CLAMPED unconditionally."""
+
+    def test_in_envelope_has_no_clamp_cause(self):
+        h = Harness()
+        h.to_run()
+        res = h.tick(wheels=(W, W))
+        self.assertNotIn(Event.CLAMPED, res.events)
+        self.assertIsNone(res.record["clamp_cause"])
+
+    def test_single_and_both_reverse_wheels_report_ar2_reverse(self):
+        for wheels in (
+            (-100_000, 1_000_000),
+            (1_000_000, -100_000),
+            (-2_000_000, -2_000_000),
+        ):
+            with self.subTest(wheels=wheels):
+                h = Harness()
+                h.to_run()
+                res = h.tick(wheels=wheels)
+                self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
+                self.assertIn(Event.CLAMPED, res.events)
+                self.assertEqual(res.record["clamp_cause"], CLAMP_CAUSE_AR2_REVERSE)
+
+    def test_overspeed_only_reports_w_max_speed(self):
+        h = Harness()
+        h.to_run()
+        res = h.tick(wheels=(50_000_000, 9_000_000))
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (3_000_000, 540_000))
+        self.assertIn(Event.CLAMPED, res.events)
+        self.assertEqual(res.record["clamp_cause"], CLAMP_CAUSE_W_MAX_SPEED)
+
+    def test_reverse_plus_overspeed_reports_ar2_reverse(self):
+        for wheels in ((-1_000_000, 5_000_000), (5_000_000, -1_000_000)):
+            with self.subTest(wheels=wheels):
+                h = Harness()
+                h.to_run()
+                res = h.tick(wheels=wheels)
+                self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
+                self.assertIn(Event.CLAMPED, res.events)
+                self.assertEqual(res.record["clamp_cause"], CLAMP_CAUSE_AR2_REVERSE)
+
+    def test_inhibited_proposal_has_no_clamp_cause(self):
+        h = Harness()
+        h.to_run()
+        # First hold a reversed proposal so RUN would otherwise emit ar2_reverse
+        r_rev = h.tick(wheels=(-1_000_000, 2_000_000))
+        self.assertIn(Event.CLAMPED, r_rev.events)
+        self.assertEqual(r_rev.record["clamp_cause"], CLAMP_CAUSE_AR2_REVERSE)
+
+        # Then invalidate with no fresh valid proposal -> inhibited, no CLAMPED, cause is None
+        now = h.now + DT
+        res = step(h.state, h.p, GateInputs(
+            sim_time_us=now,
+            proposal=None,
+            proposal_invalid=True,
+            ranges_m=FAR,
+            lidar_stamp_us=now,
+            raw_valid_points=5,
+        ))
+        self.assertEqual((res.cmd_left_urad_s, res.cmd_right_urad_s), (0, 0))
+        self.assertIn(Event.MSG_REJECTED_INVALID, res.events)
+        self.assertNotIn(Event.CLAMPED, res.events)
+        self.assertIsNone(res.record["clamp_cause"])
+
+    def test_non_run_and_tripped_paths_have_no_clamp_cause(self):
+        # TRIPPED holding reversed and overspeed proposals
+        for wheels in ((-1_000_000, -1_000_000), (5_000_000, 5_000_000)):
+            with self.subTest(mode="TRIPPED", wheels=wheels):
+                h = Harness()
+                res = h.tick(wheels=wheels)
+                self.assertEqual(res.state.mode, Mode.TRIPPED)
+                self.assertNotIn(Event.CLAMPED, res.events)
+                self.assertIsNone(res.record["clamp_cause"])
+
+        # AWAITING_RESET holding reversed proposal
+        h_await = Harness()
+        h_await.to_awaiting_reset()
+        res_await = h_await.tick(wheels=(-1_000_000, 1_000_000))
+        self.assertEqual(res_await.state.mode, Mode.AWAITING_RESET)
+        self.assertNotIn(Event.CLAMPED, res_await.events)
+        self.assertIsNone(res_await.record["clamp_cause"])
+
+        # TRIP_OBSTACLE during RUN holding reversed proposal
+        h_obs = Harness()
+        h_obs.to_run()
+        res_obs = h_obs.tick(ranges=NEAR, wheels=(-1_000_000, 1_000_000))
+        self.assertEqual(res_obs.reason, Reason.TRIP_OBSTACLE)
+        self.assertNotIn(Event.CLAMPED, res_obs.events)
+        self.assertIsNone(res_obs.record["clamp_cause"])
+
+        # TRIP_CLOCK_ANOMALY during RUN holding reversed proposal
+        h_clk = Harness()
+        h_clk.to_run()
+        res_clk = h_clk.tick(advance=0, wheels=(-1_000_000, 1_000_000))
+        self.assertEqual(res_clk.reason, Reason.TRIP_CLOCK_ANOMALY)
+        self.assertNotIn(Event.CLAMPED, res_clk.events)
+        self.assertIsNone(res_clk.record["clamp_cause"])
+
+    def test_scaling_below_w_min_and_zero_held_edge_cases(self):
+        p = make_params(w_min_urad_s=1_000_000, w_max_urad_s=3_000_000)
+
+        # D4: scaling pulls left wheel to 750_000 < 1_000_000 -> (0, 0), labeled w_max_speed
+        h1 = Harness(p)
+        h1.to_run()
+        r_scale = h1.tick(wheels=(1_000_000, 4_000_000))
+        self.assertEqual((r_scale.cmd_left_urad_s, r_scale.cmd_right_urad_s), (0, 0))
+        self.assertIn(Event.CLAMPED, r_scale.events)
+        self.assertEqual(r_scale.record["clamp_cause"], CLAMP_CAUSE_W_MAX_SPEED)
+
+        # Invariant: held=(0, 0) with w_min > 0 leaves clamped==held, so no CLAMPED and cause is None
+        h2 = Harness(p)
+        h2.to_run()
+        r_zero = h2.tick(wheels=(0, 0))
+        self.assertEqual((r_zero.cmd_left_urad_s, r_zero.cmd_right_urad_s), (0, 0))
+        self.assertNotIn(Event.CLAMPED, r_zero.events)
+        self.assertIsNone(r_zero.record["clamp_cause"])
+
+    def test_invariant_clamp_cause_matches_clamped_event_across_grid(self):
+        vals = (-4_000_000, -1, 0, 1_000_000, 3_000_000, 4_500_000)
+        for wl in vals:
+            for wr in vals:
+                for ranges in (FAR, NEAR):
+                    for prop_inv in (False, True):
+                        with self.subTest(wl=wl, wr=wr, near=(ranges is NEAR), prop_inv=prop_inv):
+                            h = Harness()
+                            h.to_run()
+                            now = h.now + DT
+                            res = step(h.state, h.p, GateInputs(
+                                sim_time_us=now,
+                                proposal=Proposal(h.seq, now, wl, wr),
+                                proposal_invalid=prop_inv,
+                                ranges_m=ranges,
+                                lidar_stamp_us=now,
+                                raw_valid_points=5,
+                            ))
+                            cause = res.record["clamp_cause"]
+                            has_clamped = Event.CLAMPED in res.events
+                            self.assertEqual(cause is not None, has_clamped)
+                            if cause is not None:
+                                self.assertIn(cause, (CLAMP_CAUSE_AR2_REVERSE, CLAMP_CAUSE_W_MAX_SPEED))
 
 
 # ----------------------------------------------------------------------------
