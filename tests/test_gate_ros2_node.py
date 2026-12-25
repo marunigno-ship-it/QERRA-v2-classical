@@ -21,10 +21,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from gate.gate_config import DEFAULT_MAX_RUN_TICK_GAP_US, get_live_gate_params
 from gate.gate_core import (
+    CLAMP_CAUSE_AR2_REVERSE,
+    CLAMP_CAUSE_W_MAX_SPEED,
     GATE_CORE_VERSION,
     GateInputs,
     GateState,
     Mode,
+    Proposal,
     Reason,
     RESET_SOURCE_OPERATOR,
     initial_state,
@@ -52,6 +55,7 @@ from ros2.qerra_gate_node import (
     open_node_flight_logger,
     process_laser_scan,
     require_ros2,
+    should_skip_stale_run_state,
     twist_to_proposal,
     twist_to_wheel_speeds,
     validate_cmd_vel_types,
@@ -65,8 +69,8 @@ class TestGateRos2Translators(unittest.TestCase):
 
     def test_version_and_import_guard(self) -> None:
         """Confirms node/core version metadata and that require_ros2 fails loudly on Windows."""
-        self.assertEqual(NODE_VERSION, "0.4.0")
-        self.assertEqual(GATE_CORE_VERSION, "0.6")
+        self.assertEqual(NODE_VERSION, "0.5.0")
+        self.assertEqual(GATE_CORE_VERSION, "0.7")
         self.assertEqual(DEFAULT_HSR_TOPIC, "/hsr/telemetry")
         self.assertEqual(DEFAULT_CMD_VEL_IN_TYPE, "twist")
         self.assertEqual(DEFAULT_CMD_VEL_OUT_TYPE, "twist")
@@ -75,6 +79,98 @@ class TestGateRos2Translators(unittest.TestCase):
         if not ROS2_AVAILABLE:
             with self.assertRaises(RuntimeError):
                 require_ros2()
+
+    def test_should_skip_stale_run_state_matrix(self) -> None:
+        """Skips ONLY late/negative-elapsed Mode.RUN state frames; TRIPPED/AWAITING_RESET publish."""
+        limit = 180_000
+        cases = [
+            (Mode.RUN, 0, False),
+            (Mode.RUN, limit, False),
+            (Mode.RUN, limit + 1, True),
+            (Mode.RUN, 5_000_000, True),
+            (Mode.RUN, -1, True),
+            (Mode.TRIPPED, 0, False),
+            (Mode.TRIPPED, limit, False),
+            (Mode.TRIPPED, limit + 1, False),
+            (Mode.TRIPPED, 5_000_000, False),
+            (Mode.TRIPPED, -1, False),
+            (Mode.AWAITING_RESET, 0, False),
+            (Mode.AWAITING_RESET, limit, False),
+            (Mode.AWAITING_RESET, limit + 1, False),
+            (Mode.AWAITING_RESET, 5_000_000, False),
+            (Mode.AWAITING_RESET, -1, False),
+        ]
+        for mode, elapsed_us, expected in cases:
+            with self.subTest(mode=mode, elapsed_us=elapsed_us):
+                self.assertEqual(should_skip_stale_run_state(mode, elapsed_us, limit), expected)
+
+    def test_format_gate_state_json_clamp_cause_telemetry(self) -> None:
+        """Verifies clamp_cause serialization across RUN, clamped, FAULT, log failure, and legacy dicts."""
+        params = get_live_gate_params(lidar_n_expected=5, hsr_required=False)
+        s_run = GateState(mode=Mode.RUN, last_tick_us=100_000 - 32_000)
+
+        # In-envelope RUN -> null
+        res_ok = step(s_run, params, GateInputs(
+            sim_time_us=100_000,
+            proposal=Proposal(seq=1, sim_stamp_us=100_000, left_urad_s=2_000_000, right_urad_s=2_000_000),
+            ranges_m=[2.0] * 5,
+            lidar_stamp_us=100_000,
+        ))
+        data_ok = json.loads(format_gate_state_json(res_ok.state, res_ok.record))
+        self.assertIn("clamp_cause", data_ok)
+        self.assertIsNone(data_ok["clamp_cause"])
+
+        # Over-speed RUN -> w_max_speed
+        res_spd = step(res_ok.state, params, GateInputs(
+            sim_time_us=132_000,
+            proposal=Proposal(seq=2, sim_stamp_us=132_000, left_urad_s=4_000_000, right_urad_s=2_000_000),
+            ranges_m=[2.0] * 5,
+            lidar_stamp_us=132_000,
+        ))
+        data_spd = json.loads(format_gate_state_json(res_spd.state, res_spd.record))
+        self.assertIn("CLAMPED", data_spd["events"])
+        self.assertEqual(data_spd["clamp_cause"], CLAMP_CAUSE_W_MAX_SPEED)
+
+        # Reverse RUN -> ar2_reverse
+        res_rev = step(res_spd.state, params, GateInputs(
+            sim_time_us=164_000,
+            proposal=Proposal(seq=3, sim_stamp_us=164_000, left_urad_s=-500_000, right_urad_s=1_000_000),
+            ranges_m=[2.0] * 5,
+            lidar_stamp_us=164_000,
+        ))
+        data_rev = json.loads(format_gate_state_json(res_rev.state, res_rev.record))
+        self.assertIn("CLAMPED", data_rev["events"])
+        self.assertEqual(data_rev["clamp_cause"], CLAMP_CAUSE_AR2_REVERSE)
+
+        # FAULT latch -> null even if result_record carries a clamp_cause
+        data_fault = json.loads(format_gate_state_json(
+            res_rev.state,
+            res_rev.record,
+            fault_latched=True,
+            fault_reason="boom",
+        ))
+        self.assertEqual(data_fault["mode"], "FAULT")
+        self.assertIn("clamp_cause", data_fault)
+        self.assertIsNone(data_fault["clamp_cause"])
+
+        # log_write_failed -> TRIPPED and null clamp_cause even if result_record carries one
+        data_logfail = json.loads(format_gate_state_json(
+            res_rev.state,
+            res_rev.record,
+            log_write_failed=True,
+        ))
+        self.assertEqual(data_logfail["mode"], "TRIPPED")
+        self.assertEqual(data_logfail["reason"], Reason.TRIP_LOG_FAILURE)
+        self.assertIn("clamp_cause", data_logfail)
+        self.assertIsNone(data_logfail["clamp_cause"])
+
+        # Legacy dict without clamp_cause -> null
+        data_legacy = json.loads(format_gate_state_json(
+            res_ok.state,
+            {"reason": "PASS", "events": []},
+        ))
+        self.assertIn("clamp_cause", data_legacy)
+        self.assertIsNone(data_legacy["clamp_cause"])
 
     def test_validate_cmd_vel_types_valid_combinations(self) -> None:
         """Verifies valid cmd_vel_in_type and cmd_vel_out_type combinations."""
