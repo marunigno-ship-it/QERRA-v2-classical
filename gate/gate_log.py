@@ -233,6 +233,10 @@ class GateLogger:
         if self.seq == 0 and self.manifest is not None:
             record["manifest"] = self.manifest
 
+        # Persist clamp cause when provided by step_record (gate_core >= 0.7)
+        if "clamp_cause" in step_record:
+            record["clamp_cause"] = step_record["clamp_cause"]
+
         # Persist inputs for deterministic replay if present
         if "inputs" in step_record and step_record["inputs"] is not None:
             record["inputs"] = step_record["inputs"]
