@@ -480,7 +480,7 @@ python verify_log.py results/DEMO10_FROZEN_FRAME_20261120_125540/gate_audit.json
 
 **QERRA-v2 Classical** is licensed under the [Apache License 2.0](LICENSE). You can use, modify, distribute and integrate it, including commercially, as long as the copyright and license notices are kept. The core frameworks, vector logic and scoring architectures are archived on Zenodo.
 
-- **DOI (Zenodo):** https://doi.org/10.5281/zenodo.25065123
+- **DOI (Zenodo):** https://doi.org/10.5281/zenodo.25655257
 - **ORCID:** https://orcid.org/0009-0009-4100-9881
 
 *QERRA-v2 Classical is an early research prototype and an unrated supervisory execution guard. Under EU Machinery Regulation (EU) 2023/1230 and the EU AI Act (Regulation (EU) 2024/1689), QERRA does not replace certified hardware emergency stops, SIL/PL safety controllers, or redundant physical interlocks.*
