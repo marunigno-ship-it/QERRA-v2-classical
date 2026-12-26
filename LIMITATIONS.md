@@ -2,7 +2,7 @@
 
 **Last updated:** 25 December 2026  
 **Engine version:** Gate Core v0.7 + QERRA-HSR v0.1 + HSR Telemetry Contract v0.4.0 + ROS 2 Node v0.5.0 (Package metadata v2.7.0)  
-**Baseline note:** the official Jazzy apt package `ros-jazzy-qerra-core` `2.6.0-1` (`2.6.0-1noble.20261212.153205`, released in `jazzy/2026-12-22`) still ships tag `v2.6.0` (`02d0ee2`, 10 Dec), not the current GitHub `main` at `3bfe952` (Gate Core `0.7`, node `0.5.0`). The apt package remains on `v2.6.0` until the `v2.7.0` package syncs. Phase 3 and Demo 11 `full_03` ran on the earlier `main` commit `0df064f` (Gate Core `0.6`, node `0.4.0`).
+**Baseline note:** the official Jazzy apt package `ros-jazzy-qerra-core` `2.6.0-1` (`2.6.0-1noble.20261212.153205`, released in `jazzy/2026-12-22`) still ships tag `v2.6.0` (`02d0ee2`, 10 Dec), not GitHub `main` (Gate Core `0.7`, node `0.5.0`, package `2.7.0`). The apt package remains on `v2.6.0` until the `v2.7.0` package syncs. Phase 3 and Demo 11 `full_03` ran on the earlier `main` commit `0df064f` (Gate Core `0.6`, node `0.4.0`).
 
 This document is maintained with full transparency as part of QERRA's
 commitment to explainability. The same honesty that applies to the system's
