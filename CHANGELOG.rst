@@ -2,6 +2,14 @@
 Changelog for package qerra_core
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.7.0 (2026-12-25)
+------------------
+* Gate Core v0.7 clamp_cause telemetry and log field (Choice B): kept Event.CLAMPED in events for backward compatibility and added clamp_cause (ar2_reverse, w_max_speed, or null) in gate/gate_core.py, persisted in gate/gate_log.py when present (covered by SHA-256 hash chain), and exposed in /gate/state JSON (null on FAULT and log_write_failed ticks).
+* Strict clamp_cause replay check in verify_log.py: added _clamp_cause_required() enforcing clamp_cause presence and exact match for gate_version >= 0.7 (or missing/unparseable version) while keeping legacy <= 0.6 logs replayable (verified 63 of 63 Phase 3 and 72 of 72 Demo 11 archived logs).
+* ROS 2 node v0.5.0 stale RUN state guard and post-2.6.0 freeze hardening: includes Mode.RUN tick-gap overrun latch (TRIP_TICK_OVERRUN, max_run_tick_gap_ms parameter and launch argument, default 180 ms), mid-tick stale-nonzero-command guard with decision-time TwistStamped stamping, and should_skip_stale_run_state() skipping late/negative-elapsed Mode.RUN /gate/state frames while keeping TRIPPED, AWAITING_RESET, and TRIP_LOG_FAILURE publishing.
+* Added clamp_cause and stale RUN state test coverage (TestClampCause, TestClampCauseLogging, tests/test_verify_clamp_cause.py, and TestGateRos2Translators matrices) alongside Demo 11 (tests/demo11/) and Phase 3 Nav2 supervision (tests/nav2_simplex/) mock-hardware suites.
+* Contributors: Marussa Metocharaki
+
 2.6.0 (2026-12-10)
 ------------------
 * Gate Core v0.6 proportional clamp and post-dwell standstill recheck: added proportional wheel scaling above w_max (emitting Event.CLAMPED) and AWAITING_RESET -> TRIPPED demotion when wheel motion resumes or wheel telemetry is lost while standstill_required is true.
