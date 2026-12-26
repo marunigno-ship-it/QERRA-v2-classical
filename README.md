@@ -63,7 +63,7 @@ Worked example, ROS 2 simulation profile, 200 mm/s: 40 mm (braking) + 20 mm (rea
 | `TRIP_SENSOR_INVALID` | No valid scan, or the scan is older than 96 ms (simulation profile), or it failed validation |
 | `TRIP_PROPOSER_STALE` / `TRIP_PROPOSER_DEAD` | No fresh velocity proposal for 150 ms, or none yet at startup |
 | `TRIP_HSR_CRITICAL`, `TRIP_HSR_INVALID`, `TRIP_HSR_STALE` | The reflex layer reports distress, or its telemetry is broken or late (when HSR is required) |
-| `TRIP_TICK_OVERRUN` | The gap between two `RUN` ticks was too long (default 180 ms or three tick periods, whichever is larger), so the process was probably frozen mid-run. `main` only; not in tag `v2.6.0` / apt `2.6.0-1` |
+| `TRIP_TICK_OVERRUN` | The gap between two `RUN` ticks was too long (default 180 ms or three tick periods, whichever is larger), so the process was probably frozen mid-run. In `main` and `v2.7.0`; not in tag `v2.6.0` / apt `2.6.0-1` |
 | `TRIP_LOG_FAILURE` | A flight-log write or `fsync` failed (requirement R-10) |
 | clock anomalies | Time ran backwards or jumped |
 
@@ -185,7 +185,7 @@ ros2 topic pub --once /gate/reset std_msgs/msg/String "{data: operator}"
 | `t_react_ms` | `96.0` | Reaction-time profile; `160.0` for the 10 Hz hardware profile |
 | `lidar_period_ms` | `32.0` | Expected scan period; `100.0` for the hardware profile |
 | `lidar_stale_ms` | `96.0` | Maximum scan age; `300.0` for the hardware profile |
-| `max_run_tick_gap_ms` | `-1.0` | `-1` auto (180 ms or 3 ticks), `0` disabled, `>0` explicit. `main` only; not in tag `v2.6.0` / apt `2.6.0-1` |
+| `max_run_tick_gap_ms` | `-1.0` | `-1` auto (180 ms or 3 ticks), `0` disabled, `>0` explicit. In `main` and `v2.7.0`; not in tag `v2.6.0` / apt `2.6.0-1` |
 | `flight_log_path` | `""` | JSONL log path; empty disables logging. An existing non-empty file is never appended to; the node rotates to `.1.jsonl`, `.2.jsonl`... |
 
 Parameters are read at startup. Use a validated startup configuration, not runtime reconfiguration. Startup is refused if `hsr_source="none"` with `hsr_required=true`, if `t_react_ms` is negative or not finite, or if the stale-age rule above fails.
@@ -364,9 +364,9 @@ Binary packages come from the ROS build farm as `ros-jazzy-qerra-core`. `ros-jaz
 
 **What's next.** Phase 3 is experimentally frozen as of 21 Dec 2026. `qerra_core` stays in this repository, so that Bloom, apt, CI and pinned links stay intact. If I split the repository later, the advisory research (SEMEV-12 and THRIVE) is what would move out.
 
-Done: the documentation updates (`SAFETY_CONCEPT.md` v0.17, `docs/phase3_nav2.md` updated 24 Dec, and `LIMITATIONS.md` updated 25 Dec); `clamp_cause` (Choice B, Gate Core `0.7`, `135 of 135` archived logs replayed); and the Demo 11 stale `RUN` state guard (node `0.5.0`, `s2_retest_v050` `15 of 15 PASS` plus `1 of 1` control, with both skip warnings recorded in `S2_sigstop_08`). Post-upload `env.json` SHA-256 verification against GitHub `main` commit `3bfe952` is complete: `6 of 6` unedited source files matched exact bytes; `4 of 4` edited files had `DIFF lines: 0` and `norm_code_identical=True`, differing only by the trailing `\n` added by the GitHub upload. Both CI workflows were green at `3bfe952` (`ROS 2 Jazzy Validation #330` and `QERRA-v2 Classical Test Suite #1065`). Package metadata has been updated locally to `2.7.0`.
+Done: the documentation updates (`SAFETY_CONCEPT.md` v0.17, `docs/phase3_nav2.md` updated 24 Dec, and `LIMITATIONS.md` updated 25 Dec); `clamp_cause` (Choice B, Gate Core `0.7`, `135 of 135` archived logs replayed); and the Demo 11 stale `RUN` state guard (node `0.5.0`, `s2_retest_v050` `15 of 15 PASS` plus `1 of 1` control, with both skip warnings recorded in `S2_sigstop_08`). Post-upload `env.json` SHA-256 verification against GitHub `main` commit `3bfe952` is complete: `6 of 6` unedited source files matched exact bytes; `4 of 4` edited files had `DIFF lines: 0` and `norm_code_identical=True`, differing only by the trailing `\n` added by the GitHub upload. Both CI workflows were green at `3bfe952` (`ROS 2 Jazzy Validation #330` and `QERRA-v2 Classical Test Suite #1065`). Package metadata is `2.7.0` on `main`.
 
-Remaining release steps: make the v2.7.0 release commit; tag `v2.7.0` and publish the GitHub Release; complete the Zenodo release/archive update; and submit the Bloom PR. After those release steps, run one open-loop ROS 2 bag replay of a public differential-drive bag against the tagged release. It brings real sensor noise and timing, but does not test closed-loop braking. Numbers from a real differential-drive robot or a hardware-in-the-loop setup remain the largest gap.
+Remaining release steps: tag `v2.7.0` and publish the GitHub Release; complete the Zenodo release/archive update; and submit the Bloom PR. After those release steps, run one open-loop ROS 2 bag replay of a public differential-drive bag against the tagged release. It brings real sensor noise and timing, but does not test closed-loop braking. Numbers from a real differential-drive robot or a hardware-in-the-loop setup remain the largest gap.
 
 ---
 
@@ -449,7 +449,6 @@ python tests/test_verify_manifest.py
 **25 Dec 2026 (package metadata `2.7.0`, after the GitHub upload):**
 
 - Local Windows host suite (Anaconda Python, without `QERRA_REQUIRE_NLP` and without `sentence_transformers`): 404 tests ran in 10.868 s, `OK (skipped=34)`, 0 failures, 0 errors. `hsr/`: 20 OK. `test_verify_manifest.py`: 3 of 3.
-- Local WSL2 Jazzy `colcon test --packages-select qerra_core`: 412 tests in total, 398 passed, 14 skipped, 0 errors, 0 failures.
 
 **Verify the archived flight logs** (`--replay` checks that the Gate's behavior matches the parameters recorded in Record 0. It does not show that those settings were safe):
 
